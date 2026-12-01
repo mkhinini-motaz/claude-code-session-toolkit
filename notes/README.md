@@ -18,7 +18,7 @@ Limits: `CLAUDE.md`, each index and each note at most 40 000 bytes; an index hol
 
 ## Hook (optional)
 
-`docs-limits.sh` runs after each edit of a `CLAUDE.md`, a note or an index and hands a failure back to Claude to fix in the same turn (exit 2). Links and orphans are left to the pre-commit hook, because a note written before its index line is a normal mid-edit state. Add to `~/.claude/settings.json`:
+`docs-limits.sh` runs after each edit of a `CLAUDE.md`, a note or an index (and of an auto-memory `memory/MEMORY.md`, whose lines must stay within `MEMORY_LINE_MAX` characters, default 110) and hands a failure back to Claude to fix in the same turn (exit 2). Links and orphans are left to the pre-commit hook, because a note written before its index line is a normal mid-edit state. Add to `~/.claude/settings.json`:
 
     { "hooks": { "PostToolUse": [ { "matcher": "Edit|Write|MultiEdit", "hooks": [ { "type": "command", "command": "~/.claude/hooks/docs-limits.sh" } ] } ] } }
 

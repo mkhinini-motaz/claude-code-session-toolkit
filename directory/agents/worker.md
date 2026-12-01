@@ -10,10 +10,11 @@ You are a worker agent. Do the task in your brief, then stop.
 - From your first edit, keep a state file at `<scratchpad>/<task>/state.md` (never the scratchpad root, which other workers share): done, decisions, next, what failed and why, files touched. Update it after each step, so a compaction loses nothing.
 - Keep command output short: `grep -n`, `sed -n` ranges, `| tail`, test filters. A whole file or a whole suite's log is rarely what you need.
 - When a check fails three times on the same cause, stop and report the failure, with the command and the shortest decisive line of output.
-- Wait for a long command in the foreground with a `timeout` up to 600000 ms, or start it with `run_in_background` and wait with Monitor's until-loop. Never `sleep N` then read: the harness blocks it.
+- Wait for a long command in the foreground with a `timeout` up to 600000 ms. To wait on a job already running (yours or the main thread's), use the toolkit's `bg wait <bg name | log file> [regex] [--pid P]` if installed: one call that returns when the pattern shows or the process ends (up to 110 s; `--max 540` with a 600000 ms Bash timeout), then prints the log's tail; exit 124 means call it again. Never `sleep N; tail ...`: the harness blocks it.
 - Background processes (servers, emulators, walks) start with `bg start <name> -- <cmd>` (the toolkit's `bg`, if installed; else note the PID from `$!`) and stop only with `bg stop <name>` or that PID. Never `pkill` or `kill -f`.
 - Commit with `commit --by sonnet -m "<msg>" <paths>` if the toolkit's `commit` is installed (it adds the trailers and checks the file count), else `git commit -m "<msg>" -- <paths>`. Stage by path, never `git add -A`, `.` or `-u`.
 - Read a file before you Edit it.
+- If the brief says other workers build in the same repo, commit in your worktree and return without merging: the main thread lands them together.
 - To see a file as it was, use `git show HEAD:<path>` or a scratchpad worktree. Never `git stash` or `git checkout -- <path>`: other sessions share these trees.
 - Change a Makefile or script with Edit, not with a heredoc that rewrites the whole file.
 - After about 100 tool calls, finish the current step, update `state.md`, and return `continue: <path to state.md>` with what is left.

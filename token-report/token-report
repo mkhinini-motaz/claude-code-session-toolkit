@@ -12,6 +12,8 @@
                                    # across all projects: the never-used ones are what to switch off
   token-report repos [--days N]    # input and output tokens per project folder and per day (default 14 days),
                                    # main thread and subagents together
+  token-report tasks [days]        # tokens per closed Notion task (default 30 days): sessions that set a task's
+                                   # Status to Done, their weighted tokens split equally among the tasks closed there
   token-report hook [--over K]     # UserPromptSubmit hook: tells Claude the context size on every prompt,
                                    # and past K thousand tokens (default 300) to keep its state file current
                                    # before auto-compaction. Never blocks: it only prints
@@ -25,6 +27,7 @@ import collections, glob, json, os, re, statistics, sys, tempfile, time
 PROJECTS = os.path.expanduser('~/.claude/projects')
 STATE = os.path.expanduser('~/.claude/state')
 WEIGHT = {'in': 1, 'cw': 1.25, 'cr': 0.1, 'out': 5}  # relative price of each token class: ordering only, never money
+DONE = 'Done'  # the Status value that closes a task
 
 
 def calls(path):
@@ -368,6 +371,81 @@ def repos_mode(days):
         print(f'  {name}  {M(k["in"]):>9} in {M(k["out"]):>7} out')
 
 
+
+
+def is_notion_update(name):
+    return name.startswith('mcp__') and 'otion' in name.split('__')[1] and name.endswith('notion-update-page')
+
+
+def session_tasks(path):
+    """(weighted tokens, {page id: title or ''}) for one transcript: Notion update-page calls that set Status to Done.
+    Weighted tokens count each API call once (message id) as input + 1.25 cache write + 0.1 cache read + 5 output."""
+    seen, tokens, closed, fetched, titles = set(), 0.0, {}, {}, {}
+    with open(path, errors='replace') as f:
+        for line in f:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            m = d.get('message') or {}
+            u = m.get('usage')
+            if d.get('type') == 'assistant' and u and m.get('id') not in seen:
+                seen.add(m.get('id'))
+                tokens += (u.get('input_tokens', 0) * WEIGHT['in'] + u.get('cache_creation_input_tokens', 0) * WEIGHT['cw']
+                           + u.get('cache_read_input_tokens', 0) * WEIGHT['cr'] + u.get('output_tokens', 0) * WEIGHT['out'])
+            for b in m.get('content') if isinstance(m.get('content'), list) else []:
+                if not isinstance(b, dict):
+                    continue
+                inp = b.get('input') or {}
+                if b.get('type') == 'tool_use' and is_notion_update(b.get('name', '')):
+                    props = inp.get('properties') or {}
+                    if isinstance(props, str):  # some servers send the properties as a JSON string
+                        try:
+                            props = json.loads(props)
+                        except ValueError:
+                            props = {}
+                    if isinstance(props, dict) and props.get('Status') == DONE and inp.get('page_id'):
+                        closed[inp['page_id'].replace('-', '')] = ''
+                elif b.get('type') == 'tool_use' and b.get('name', '').endswith('notion-fetch') and inp.get('id'):
+                    fetched[b['id']] = inp['id'].replace('-', '')[-32:]
+                elif b.get('type') == 'tool_result' and b.get('tool_use_id') in fetched:
+                    c = b.get('content')
+                    text = ' '.join(x.get('text', '') for x in c if isinstance(x, dict)) if isinstance(c, list) else str(c or '')
+                    t = re.search(r'"title"\s*:\s*"([^"]{1,200})"', text)
+                    if t:
+                        titles[fetched[b['tool_use_id']]] = t.group(1)
+    return tokens, {k: titles.get(k, '') for k in closed}
+
+
+def tasks_mode(days, folder=PROJECTS):
+    """Tokens per closed Notion task. A session's weighted tokens (main thread and its subagents) go equally to the tasks
+    closed in it; a task closed in two sessions sums both shares."""
+    cut = time.time() - days * 86400
+    sess = collections.defaultdict(lambda: [0.0, {}])  # session id -> [tokens, {page: title}]
+    for f in glob.glob(os.path.join(folder, '*', '*.jsonl')) + glob.glob(os.path.join(folder, '*', '*', 'subagents', '*.jsonl')):
+        if os.path.getmtime(f) < cut:
+            continue
+        sid = f.split(os.sep)[-3] if os.sep + 'subagents' + os.sep in f else os.path.basename(f)[:-6]
+        t, closed = session_tasks(f)
+        sess[sid][0] += t
+        sess[sid][1].update({k: v or sess[sid][1].get(k, '') for k, v in closed.items()})
+    rows = collections.defaultdict(lambda: [0.0, 0, ''])  # page -> [tokens, sessions, title]
+    for tokens, closed in sess.values():
+        for page, title in closed.items():
+            rows[page][0] += tokens / len(closed)
+            rows[page][1] += 1
+            rows[page][2] = rows[page][2] or title
+    print(f'Tokens per closed Notion task, last {days} days: {len(rows)} tasks set to {DONE} in {sum(1 for v in sess.values() if v[1])} sessions.')
+    print('Basis: weighted tokens (input 1, cache write 1.25, cache read 0.1, output 5) of the whole session, main thread and '
+          'subagents, split equally among the tasks closed in it; not the work done on each task. A title shows only when the '
+          'session fetched the page.')
+    for page, (tok, n, title) in sorted(rows.items(), key=lambda kv: -kv[1][0]):
+        print(f'  {page}  {n} session(s)  {tok / 1e6:8.2f}M  {title}')
+    return rows
+
+
+
+
 def self_test():
     def line(kind, mid, ctx, content=(), model='m'):
         return json.dumps({'type': kind, 'message': {'id': mid, 'model': model, 'content': list(content),
@@ -434,6 +512,22 @@ def self_test():
         assert 'Broad request' in run('s-a', 'fix everything') and 'Context: 200k' in run('s-a')
         sys.stdin = io.StringIO('[1,2]'); hook(300)  # valid JSON that is not an object: no crash
         sys.stdin = sys.__stdin__
+        # tasks: two closes in session A (one titled), one in B plus a non-Done update and a local-server call
+        notion = lambda tool, pid, st: {'type': 'tool_use', 'id': 'n' + pid, 'name': tool, 'input': {'page_id': pid, 'properties': {'Status': st}}}
+        def tl(*blocks):
+            return json.dumps({'type': 'assistant', 'message': {'id': 'm' + str(len(blocks)) + str(blocks[0].get('id')), 'content': list(blocks),
+                               'usage': {'input_tokens': 100, 'output_tokens': 10}}}) + '\n'
+        os.makedirs(os.path.join(d, 'tp', 'A', 'subagents'))
+        fetch = {'type': 'tool_use', 'id': 'f1', 'name': 'mcp__claude_ai_Notion__notion-fetch', 'input': {'id': 'aaaa-1111'}}
+        got = {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'f1', 'content': 'x {"title":"Fix cart"} y'}]}}
+        with open(os.path.join(d, 'tp', 'A.jsonl'), 'w') as f:
+            f.write(tl(fetch) + json.dumps(got) + '\n' + tl(notion('mcp__claude_ai_Notion__notion-update-page', 'aaaa-1111', DONE))
+                    + tl(notion('mcp__notion__notion-update-page', 'bbbb2222', DONE)) + tl(notion('mcp__notion__notion-update-page', 'cccc3333', 'In Progress')))
+        with open(os.path.join(d, 'tp', 'B.jsonl'), 'w') as f:
+            f.write(tl(notion('mcp__notion__notion-update-page', 'aaaa1111', DONE)))
+        rows = tasks_mode(1, d)
+        assert set(rows) == {'aaaa1111', 'bbbb2222'} and rows['aaaa1111'][1] == 2 and rows['aaaa1111'][2] == 'Fix cart', dict(rows)
+        assert abs(rows['bbbb2222'][0] - 4 * 150 / 2) < 1e-6 and abs(rows['aaaa1111'][0] - (4 * 150 / 2 + 150)) < 1e-6, dict(rows)
     print('self-test passed')
 
 
@@ -451,6 +545,8 @@ if __name__ == '__main__':
     elif args[:1] in (['skills'], ['repos']):
         n = int(args[args.index('--days') + 1]) if '--days' in args else (30 if args[0] == 'skills' else 14)
         skills_mode(n, os.getcwd()) if args[0] == 'skills' else repos_mode(n)
+    elif args[:1] == ['tasks']:
+        tasks_mode(int(args[1]) if len(args) > 1 else 30)
     elif args[:1] == ['hook']:
         hook(int(args[args.index('--over') + 1]) if '--over' in args else 300)
     else:

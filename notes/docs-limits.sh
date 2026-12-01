@@ -9,6 +9,11 @@
 f=$(jq -r '.tool_input.file_path // ""' 2>/dev/null)
 case "$f" in */stale/*|*/node_modules/*|*/vendor/*) exit 0 ;; esac
 case "$f" in
+  */memory/MEMORY.md)  # auto-memory index: one short line per entry (MEMORY_LINE_MAX characters, default 110)
+    long=$(awk -v max="${MEMORY_LINE_MAX:-110}" 'length($0)>max {printf "line %d: %d characters\n", NR, length($0)}' "$f" 2>/dev/null)
+    [ -z "$long" ] && exit 0
+    printf 'MEMORY.md lines stay at %s characters or less: move detail into the memory file.\n%s\n' "${MEMORY_LINE_MAX:-110}" "$long" >&2
+    exit 2 ;;
   */CLAUDE.md|*/docs/notes/*.md) ;;
   *) hit=0; old=$IFS; IFS=,; set -f
      for i in ${NOTES_INDEXES:-architecture-notes.md}; do case "$f" in */docs/"$i") hit=1 ;; esac; done

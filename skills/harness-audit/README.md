@@ -25,6 +25,7 @@ In Claude Code:
     /harness-audit            # last 30 days, all projects
     /harness-audit 14         # last 14 days
     /harness-audit 30 --project my-app
+    /harness-audit remeasure  # check what an earlier audit built; no scan
 
 The skill only runs when you call it. It scans, reads samples, then writes `report.md`.
 
@@ -33,7 +34,8 @@ Script flags, if you run it yourself (`python3 ~/.claude/skills/harness-audit/sc
 - `scan [days]`: scan the last N days (default 30).
 - `--project NAME|PATH`: only one project folder. NAME is any part of the folder name under `~/.claude/projects`; a path is converted to that name. Environment variable `HARNESS_AUDIT_PROJECT` does the same. Default: all projects.
 - `--notes FILE`: optional end-of-session notes. Format: a `## heading` line per session, then optional lines `task: ...`, `corrections: ...`, `friction: ...`, `asked twice: ...`. They appear as `session_notes` in `data.json`.
-- `show KEY`, `excerpt FILE LINE`, `prompts FILE`, `prompts-all [days]`, `checks [since] [name]`: look at parts of the result.
+- `checks [since] [name]`: re-run the report's counts for turns after `since` (UTC, e.g. `2026-11-16T12:55`). Beyond the original counts it covers: `subagents` (sessions ranked by subagent tokens), `tasks` (tokens per closed Notion task), `prefix` (what the fixed prefix holds), `reread` (files read again with no compaction between) and `cachespike` (large cached prefixes re-written, with the likely cause). `tasks` reads Notion tool calls and the toolkit's `notion set|new ... Status=Done`.
+- `show KEY`, `excerpt FILE LINE`, `prompts FILE`, `prompts-all [days]`: look at parts of the result.
 - `selftest`: checks the transcript record shapes the counts rely on. Run it with `python3 -I collect.py selftest`.
 
 ## Requirements

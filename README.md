@@ -10,6 +10,12 @@ I measure each change to my setup on my session transcripts. A few results:
 - In one session, 221 subagent wake-ups made up 70% of the main thread's tokens. `agent-cost-line` now warns, with a token estimate, when one prompt starts its 3rd, 5th, 10th, 15th and 20th subagent.
 - Compacting at 300k tokens instead of 400k would have cut main-thread tokens by up to 32%, and compacting subagents at 200k up to 30% (a replay of my transcripts, so upper bounds). `compact-restore` puts the working state back after each compaction.
 - My rules files shrank by 44% across 10 repositories once narrative moved into notes that load on demand. `notes` hands back any `CLAUDE.md`, index or note over 40,000 bytes after each edit, and its pre-commit hook checks them again.
+- Re-measured on 1 December 2026, 11 days after these tools shipped, from my local transcripts: the `notion` script served 98% of my Notion page reads (310 `notion get`, 5 connector fetches).
+- Connector `update_content` writes fell from 754 to 5 per 14 days.
+- Scripted browser walks (`browse`) cut my Playwright MCP calls from 1,792 to 49 per 14 days, and the `apify` command replaced the Apify connector (369 calls per 14 days to 0).
+- My `agent-cost-line` estimates had run 1.7 to 6.2 times low, because every subagent wake-up reset its count.
+- After the fix they run 0.6 to 2.2 times the measured cost.
+- Claude Code blocked `sleep N; tail` polls 50 times in 11 days, all from worker agents. `bg wait` replaces them with one call.
 
 ## The tools
 
@@ -35,7 +41,7 @@ I measure each change to my setup on my session transcripts. A few results:
 
 | Tool | What it does |
 | --- | --- |
-| [`bg/`](bg/) | Starts background processes with PID files and logs in the session scratchpad, and stops them by name. |
+| [`bg/`](bg/) | Starts background processes with PID files and logs in the session scratchpad, and stops them by name. `bg wait` waits for one in a single call. |
 | [`reap-dev-servers/`](reap-dev-servers/) | Stops Metro, `next dev` and jest processes that sessions left running, at session start. |
 | [`reminders/`](reminders/) | A SessionStart hook that shows dated reminders from a TSV file, per folder. |
 | [`commit/`](commit/) | A path-scoped `git commit` for shared trees: stages only the paths you name, adds the Claude trailers, and checks the committed files. |

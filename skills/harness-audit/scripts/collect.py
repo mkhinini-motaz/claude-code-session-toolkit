@@ -9,8 +9,8 @@
   collect.py show KEY [KEY2 ...]    print one part of the newest data.json (dot path, e.g. tokens.by_week)
   collect.py excerpt FILE LINE [N]  print up to N (max 30) compact, redacted records around a line
   collect.py prompts FILE [MAX]     print up to MAX (max 60) prompts the user typed in one session, redacted
-  collect.py checks [since] [name]  re-run the report's counts (leftopen nudges fanouts askme preamble blocked context repeats
-                                    recipes) for turns after `since` (UTC prefix, e.g. 2026-11-16T12:55; default 30 days ago);
+  collect.py checks [since] [name]  re-run the report's counts (leftopen nudges fanouts askme subagents tasks preamble blocked context repeats
+                                    recipes prefix reread cachespike) for turns after `since` (UTC prefix, e.g. 2026-11-16T12:55; default 30 days ago);
                                     askme reads prompts.tsv from the newest harness-audit-* folder. Prints; writes nothing
   collect.py prompts-all [days]     every prompt typed in the last N days (default 30), all main sessions, redacted,
                                     one per line (time, project, session, line, first 600 chars) in
@@ -667,6 +667,20 @@ def prompts(file, limit=60):
                 shown += 1
 
 
+def dialog_answers(rec):
+    """The user's answers in an AskUserQuestion dialog, as '[dialog] ...', or '' for any other record."""
+    c = (rec.get("message") or {}).get("content")
+    for b in c if isinstance(c, list) else []:
+        if isinstance(b, dict) and b.get("type") == "tool_result":
+            t = b.get("content")
+            t = t if isinstance(t, str) else " ".join(x.get("text", "") for x in t or [] if isinstance(x, dict))
+            if t.startswith("Your questions have been answered"):
+                return "[dialog] " + t[len("Your questions have been answered:"):].replace("You can now continue with these answers in mind.", "").strip()
+    return ""
+
+
+
+
 def prompts_all(days=30):
     """Every typed prompt of the window in one file, so a whole-history read is one command, not a script per audit."""
     cutoff = dt.datetime.now().timestamp() - int(days) * 86400
@@ -686,6 +700,8 @@ def prompts_all(days=30):
                     except Exception:
                         continue
                     text = typed_text(rec) if rec.get("type") == "user" else ""
+                    if not text and rec.get("type") == "user":
+                        text = dialog_answers(rec)
                     if not text or text.startswith(("<", "Caveat:", "This session is being continued")) or "[Request interrupted" in text:
                         continue
                     text = SECRET.sub("[redacted]", " ".join(text.split()))
@@ -759,11 +775,13 @@ def ck_turns(since):
             if p is not None:
                 if cur and cur['ts'] >= since:
                     yield cur
-                cur = {'f': f, 'ts': o.get('timestamp', ''), 'p': p, 'hook': '', 'texts': [], 'tools': []}
+                cur = {'f': f, 'ts': o.get('timestamp', ''), 'p': p, 'hook': '', 'texts': [], 'tools': [], 'sysmsg': []}
             elif cur is None:
                 continue
             elif o.get('type') == 'attachment' and (o.get('attachment') or {}).get('hookEvent') == 'UserPromptSubmit':
                 cur['hook'] += str(o['attachment'].get('content', ''))
+            elif o.get('type') == 'attachment' and (o.get('attachment') or {}).get('type') == 'hook_system_message':
+                cur['sysmsg'].append(str(o['attachment'].get('content', '')))  # a hook's systemMessage, e.g. agent-cost-line.py
             elif o.get('type') == 'assistant' and not o.get('isSidechain'):
                 for b in o['message'].get('content', []):
                     if b.get('type') == 'text':
@@ -802,12 +820,23 @@ def ck_nudges(since):
     print(f'nudges: {ctx} prompts carried the context line; fired {dict(fired)}; reply matched {dict(followed)}')
 
 
+_N = r'\d{1,2}(?:\.\d+)?'  # under 100M: model sizes like 270M are not costs
+_NB = r'(?<![\w.])'
+_RNG = _N + r'(?:\s*[\u2013-]\s*' + _N + r')?'
+# cost lines: "about 3-6M", "3-6M tokens", bare range or N.NM, "Cost: 5 agents", old wording; not "Gemma 3 270M" or "a 400k context"
+COST_LINE = re.compile(r'\bM tokens|million tokens|median|estimated cost|Cost:\s*\d+ agents|agents this prompt|'
+                       r'(?:about|around|roughly|~)\s*' + _RNG + r'\s*M\b|(?<![\w.])' + _RNG + r'\s*M\s+(?:raw\s+)?tokens|'
+                       r'(?<![\w.])(?:' + _N + r'\s*[\u2013-]\s*' + _N + r'|\d{1,2}\.\d)M\b(?!\s*(?:param|context|model|window))', re.I)
+
+
+
+
 def ck_fanouts(since):
     rows = []
     for t in ck_turns(since):
         a = t['tools'].count('Agent')
         if a >= 3 and not t['p'].startswith('This session is being continued'):
-            cost = bool(re.search(r'\bM tokens|million tokens|median|estimated cost|about \d+M', ' '.join(t['texts']), re.I))
+            cost = bool(COST_LINE.search(' '.join(t['texts'] + t['sysmsg'])))
             rows.append((t['ts'][:16], a, cost))
     print(f'fanouts: {len(rows)} new turns spawned 3+ agents; with a cost line {sum(r[2] for r in rows)}; '
           f'5+ agents without one {sum(1 for r in rows if r[1] >= 5 and not r[2])}')
@@ -816,10 +845,50 @@ def ck_fanouts(since):
 def ck_askme(since):
     pat = re.compile(r'ask me|ask the questions|questions to me|ask more questions|reask|re-ask|didnt decline', re.I)
     found = sorted(project_root().glob('harness-audit-*/prompts.tsv'))
-    rows = [l.split('\t') for l in open(found[-1], errors='replace') if l[:16] >= since[:16]] if found else []
-    hits = [r for r in rows if len(r) > 4 and pat.search(r[4])]
+    rows, seen = [], set()
+    for l in open(found[-1], errors='replace') if found else []:
+        r = l.split('\t')
+        if len(r) < 5 or r[4].startswith('[dialog] '):
+            continue
+        if (r[1], r[2]) not in seen:  # a session's opening prompt states a preference, it corrects nothing
+            seen.add((r[1], r[2]))
+            continue
+        if l[:16] >= since[:16]:
+            rows.append(r)
+    hits = [r for r in rows if pat.search(r[4])]
     print(f'askme: {len(hits)} prompts in {len({r[2] for r in hits})} sessions ask Claude to put its questions '
           f'(from the newest harness-audit-*/prompts.tsv; run collect.py prompts-all first)')
+
+
+def ck_subagents(since):
+    """Top 10 sessions by their subagents' tokens after SINCE: runs, raw (all classes), rank_weight (not money)."""
+    by = {}
+    for f in ck_subs():
+        sid = f.split('/subagents/')[0].rsplit('/', 1)[1]
+        seen, tok = set(), collections.Counter()
+        for o in ck_records(f):
+            m = o.get('message') or {}
+            u = m.get('usage')
+            if o.get('type') != 'assistant' or o.get('timestamp', '') < since or not isinstance(u, dict):
+                continue
+            key = m.get('id') or o.get('requestId') or o.get('uuid')
+            if key in seen:
+                continue
+            seen.add(key)
+            for c, k in zip(CLASSES, ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens')):
+                tok[c] += u.get(k) or 0
+        if tok:
+            s = by.setdefault(sid, {'runs': 0, 'raw': 0, 'w': 0, 'dir': f.split('/subagents/')[0]})
+            s['runs'] += 1
+            s['raw'] += sum(tok.values())
+            s['w'] += round(sum(tok[c] * WEIGHT[c] for c in CLASSES))
+    for sid, s in sorted(by.items(), key=lambda kv: -kv[1]['w'])[:10]:
+        title = ''
+        for o in ck_records(s['dir'] + '.jsonl') if os.path.exists(s['dir'] + '.jsonl') else ():
+            if o.get('type') == 'ai-title':
+                title = o.get('aiTitle') or title
+        print(f"subagents: {sid[:8]}  {s['runs']:>3} runs  raw {s['raw']:>13,}  weighted {s['w']:>12,}  {title[:60]}")
+
 
 
 def ck_preamble(since):
@@ -995,8 +1064,287 @@ def ck_recipes(since):
 
 
 
-CHECKS = dict(leftopen=ck_leftopen, nudges=ck_nudges, fanouts=ck_fanouts, askme=ck_askme, preamble=ck_preamble, blocked=ck_blocked,
-              context=ck_context, repeats=ck_repeats, recipes=ck_recipes)
+NOTION_WRITE = re.compile(r'notion-(update-page|create-pages)$')
+NOTION_DONE_CLI = re.compile(r'(?:notion|\$\{?\w+\}?)\s+(?:set|new)\b[^\n]*Status=["\']?Done')  # `$N set` when N=bin/notion
+HEX32 = re.compile(r'(?<![0-9a-f-])[0-9a-f]{32}(?![0-9a-f-])')
+PAGE_ID = re.compile(r'"id":\s*"([0-9a-f-]{32,36})"')
+
+
+def done_pages(block):
+    """Page ids (or None for a created page: the id comes from the result) a Notion write tool_use sets to Status Done.
+    update-page: input.properties.Status == "Done" (command update_properties); create-pages: a page with properties.Status "Done"."""
+    name, inp = block.get('name') or '', block.get('input') or {}
+    if name == 'Bash' and block.get('type') == 'tool_use':  # a Notion REST script: `notion set <page> Status=Done`, `notion new <db> ... Status=Done`
+        cmd = str(inp.get('command', ''))
+        if 'bin/notion' not in cmd or not NOTION_DONE_CLI.search(cmd):
+            return []
+        # ponytail: every bare 32-hex id in the command but a query/new target counts; a page held only in a variable set elsewhere is one close
+        ids = set(HEX32.findall(cmd)) - set(re.findall(r'(?:notion|\$\{?\w+\}?)\s+(?:query|new)\s+["\']?([0-9a-f]{32})', cmd))
+        if re.search(r'(?:notion|\$\{?\w+\}?)\s+new\b[^\n]*Status=["\']?Done', cmd):
+            ids.add(block.get('id') or 'new')
+        return sorted(ids) or [block.get('id') or 'set']
+    m = NOTION_WRITE.search(name)
+    if block.get('type') != 'tool_use' or not m or not isinstance(inp, dict):
+        return []
+    if m.group(1) == 'update-page':
+        props = inp.get('properties')
+        ok = isinstance(props, dict) and props.get('Status') == 'Done' and inp.get('page_id')
+        return [inp['page_id'].replace('-', '')] if ok else []
+    return [None for pg in inp.get('pages') or [] if isinstance(pg, dict) and (pg.get('properties') or {}).get('Status') == 'Done']
+
+
+def ck_tasks(since):
+    """Tokens per closed Notion task, per session (main plus subagents) after SINCE; a page counts once, at its first close.
+    ponytail: a task closed by hand in Notion, or a close this transcript never shows, is invisible."""
+    sess = {}  # sid -> {proj, title, model, tok_main, tok_sub, pages(set), commits}
+    for f in ck_mains() + ck_subs():
+        sub = '/subagents/' in f
+        sid = f.split('/subagents/')[0].rsplit('/', 1)[1] if sub else os.path.basename(f)[:-6]
+        s = sess.setdefault(sid, {'proj': f.split('/projects/')[1].split('/')[0], 'title': '', 'models': collections.Counter(),
+                                  'main': 0, 'sub': 0, 'raw': 0, 'pages': {}, 'commits': 0})
+        seen, pend = set(), {}
+        for o in ck_records(f):
+            if o.get('type') == 'ai-title':
+                s['title'] = o.get('aiTitle') or s['title']
+            ts = o.get('timestamp', '')
+            m = o.get('message') or {}
+            content = m.get('content')
+            if o.get('type') == 'assistant' and ts >= since:
+                u = m.get('usage')
+                key = m.get('id') or o.get('requestId') or o.get('uuid')
+                if isinstance(u, dict) and key not in seen:
+                    seen.add(key)
+                    n = [u.get(k) or 0 for k in ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens')]
+                    w = round(sum(a * WEIGHT[c] for a, c in zip(n, CLASSES)))
+                    s['sub' if sub else 'main'] += w
+                    s['raw'] += sum(n)
+                    if not sub and m.get('model') and m['model'] != '<synthetic>':
+                        s['models'][m['model']] += 1
+            if not isinstance(content, list):
+                continue
+            for b in content:
+                if not isinstance(b, dict):
+                    continue
+                if b.get('type') == 'tool_use' and ts >= since:
+                    if b.get('name') == 'Bash' and 'bin/commit --by' in str((b.get('input') or {}).get('command')):
+                        s['commits'] += 1
+                    for pid in done_pages(b):
+                        if pid:
+                            s['pages'].setdefault(pid, ts)
+                        else:
+                            pend[b['id']] = ts
+                elif b.get('type') == 'tool_result' and b.get('tool_use_id') in pend:
+                    for pid in PAGE_ID.findall(result_text(b)):
+                        pid = pid.replace('-', '')
+                        s['pages'].setdefault(pid, pend[b['tool_use_id']])
+    first = {}  # a page counts once overall, in the session of its earliest close
+    for sid, s in sess.items():
+        for pid, ts in s['pages'].items():
+            if pid not in first or ts < first[pid][0]:
+                first[pid] = (ts, sid)
+    for sid, s in sess.items():
+        s['pages'] = {p: t for p, t in s['pages'].items() if first[p][1] == sid}
+    rows, nocommit = [], [0, 0]
+    for sid, s in sess.items():
+        w = s['main'] + s['sub']
+        n = len(s['pages'])
+        if n:
+            rows.append(dict(sid=sid, proj=s['proj'], title=s['title'], n=n, w=w // n, raw=s['raw'] // n, sub=s['sub'] / w if w else 0,
+                             model=(s['models'].most_common(1) or [('?', 0)])[0][0]))
+        elif s['commits']:
+            nocommit[0] += 1
+            nocommit[1] += w
+    rows.sort(key=lambda r: -r['w'])
+    med = lambda v: int(statistics.median(v)) if v else 0
+    for r in rows[:15]:
+        print(f"tasks: {r['sid'][:8]}  {r['n']:>2} closed  weighted/task {r['w']:>12,}  raw/task {r['raw']:>13,}  {r['model'][:22]:22} sub {100 * r['sub']:3.0f}%  {r['title'][:50]}")
+    print(f"tasks: {len(rows)} sessions closed {sum(r['n'] for r in rows)} tasks; median weighted per task {med([r['w'] for r in rows]):,}")
+    for key, label in (('model', 'model'), ('proj', 'project')):
+        for v in sorted({r[key] for r in rows}):
+            g = [r for r in rows if r[key] == v]
+            print(f"tasks by {label}: {v[-40:]}  {len(g)} sessions  {sum(r['n'] for r in g)} tasks  median weighted/task {med([r['w'] for r in g]):,}")
+    print(f"tasks: {nocommit[0]} sessions with commits but no task closed; weighted total {nocommit[1]:,}")
+
+
+def ck_fast(path, requests=False):
+    """Records minus the bulky api-request copies (blob and shape always; plain requests unless REQUESTS)."""
+    with open(path, errors='replace') as fh:
+        for line in fh:
+            if line.startswith('{"type":"api-request') and not (requests and line.startswith('{"type":"api-request",')):
+                continue
+            try:
+                yield json.loads(line)
+            except ValueError:
+                pass
+
+
+def ck_files_since(since):
+    cut = parse_ts(since[:16] + ('' if len(since) > 10 else 'T00:00') + '+00:00')
+    for f in ck_mains() + ck_subs():
+        if cut is None or dt.datetime.fromtimestamp(os.path.getmtime(f), dt.timezone.utc) >= cut:
+            yield f, 'sub' if '/subagents/' in f else 'main'
+
+
+def ck_head(text):
+    return SECRET.sub('<secret>', re.sub(r'\s+', ' ', text))[:90]
+
+
+def ck_prefix(since):
+    """What requests carry before the conversation: each tool definition (newest api-request-shape per transcript) and
+    paragraphs of the first user messages (api-request-blob) re-sent across sessions or twice in one message. Tokens = chars/4."""
+    tools, systems, n = collections.defaultdict(list), collections.defaultdict(list), collections.Counter()
+    para_s, para_len, para_head, dup_s = collections.defaultdict(set), {}, {}, collections.defaultdict(set)
+    for f, th in ck_files_since(since):
+        sid, shape, blobs = ck_sid(f), None, collections.Counter()
+        with open(f, errors='replace') as fh:
+            for line in fh:
+                if line.startswith('{"type":"api-request-shape"'):
+                    shape = line
+                elif line.startswith('{"type":"api-request-blob"'):
+                    try:
+                        m = json.loads(line).get('message') or {}
+                    except ValueError:
+                        continue
+                    c = m.get('content')
+                    text = c if isinstance(c, str) else '\n\n'.join(b.get('text', '') for b in c or [] if isinstance(b, dict) and b.get('type') == 'text')
+                    if m.get('role') not in ('user', 'system') or not text or blobs[m['role']] >= 3:
+                        continue
+                    blobs[m['role']] += 1
+                    paras = [p.strip() for p in re.split(r'\n\s*\n', text) if len(p.strip()) >= 200]
+                    for p, k in collections.Counter(paras).items():
+                        key = (th, p)
+                        para_s[key].add(sid)
+                        para_len[key], para_head[key] = len(p), ck_head(p)
+                        if k > 1:
+                            dup_s[key].add(sid)
+        if shape:
+            try:
+                s = json.loads(shape)['shape']
+            except (ValueError, KeyError):
+                continue
+            n[th] += 1
+            systems[th].append(sum(len(b.get('text', '')) for b in s.get('system') or []))
+            for t in s.get('tools') or []:
+                tools[(th, t.get('name', '?'))].append(len(json.dumps(t)))
+    med = lambda v: sorted(v)[len(v) // 2]
+    for th in sorted(n):
+        rows = sorted(((med(v), len(v), k[1]) for k, v in tools.items() if k[0] == th), reverse=True)
+        print(f"prefix: {th}: {n[th]} transcripts; system blocks median {med(systems[th]):,} chars; tool definitions (median chars, ~tokens, in N transcripts):")
+        for size, cnt, name in rows[:15]:
+            print(f"  {size:>8,} ~{size // 4:>6,} tok  {cnt:>5}  {name}")
+    print("prefix: paragraphs of first user messages re-sent in 3+ sessions (thread, sessions, chars, ~tokens x sessions, start):")
+    rows = sorted(((para_len[k] * len(v), k) for k, v in para_s.items() if len(v) >= 3), reverse=True)
+    for w, k in rows[:25]:
+        print(f"  {k[0]:4} {len(para_s[k]):>5} {para_len[k]:>7,} {w // 4:>12,}  {para_head[k]}")
+    print("prefix: paragraphs sent twice in one message (thread, sessions, chars, start):")
+    for k, v in sorted(dup_s.items(), key=lambda kv: -para_len[kv[0]] * len(kv[1]))[:10]:
+        print(f"  {k[0]:4} {len(v):>5} {para_len[k]:>7,}  {para_head[k]}")
+
+
+def ck_reread(since):
+    """Text lines a Read returned that the same transcript already held: an overlapping range or a repeat of the file, with no
+    edit of it and no compaction between (either one makes the next read new). Tokens = overlapping lines x that result's
+    chars per line / 4. Also counts the paths read in 10+ ranges by one transcript (a big file read in slices)."""
+    tot, by_path, by_sess, sliced = collections.Counter(), collections.Counter(), collections.Counter(), collections.Counter()
+    for f, th in ck_files_since(since):
+        held, pending, ranges = {}, {}, collections.Counter()
+        for o in ck_fast(f):
+            t = o.get('type')
+            if t == 'system' and o.get('subtype') == 'compact_boundary':
+                held = {}
+            elif t == 'assistant':
+                for b in o['message'].get('content') or []:
+                    if not isinstance(b, dict) or b.get('type') != 'tool_use':
+                        continue
+                    inp = b.get('input') or {}
+                    path = inp.get('file_path') or inp.get('notebook_path')
+                    if b.get('name') == 'Read' and path and not inp.get('pages'):
+                        pending[b.get('id')] = (path, int(inp.get('offset') or 1))
+                    elif b.get('name') in EDITS and path:
+                        held.pop(path, None)
+            elif t == 'user' and isinstance(o['message'].get('content'), list):
+                for b in o['message']['content']:
+                    if not isinstance(b, dict) or b.get('type') != 'tool_result' or b.get('tool_use_id') not in pending:
+                        continue
+                    path, start = pending.pop(b['tool_use_id'])
+                    c = b.get('content')
+                    text = c if isinstance(c, str) else ''.join(x.get('text', '') for x in c or [] if isinstance(x, dict))
+                    if b.get('is_error') or not text:
+                        continue
+                    lines = text.count('\n') + 1
+                    got = set(range(start, start + lines))
+                    again = len(got & held.get(path, set()))
+                    held[path] = held.get(path, set()) | got
+                    ranges[path] += 1
+                    if again and o.get('timestamp', '') >= since:
+                        tok = again * len(text) // lines // 4
+                        tot[(th, 'calls')] += 1
+                        tot[(th, 'tokens')] += tok
+                        by_path[path.replace(str(HOME), '~')] += tok
+                        by_sess[(th, ck_sid(f))] += tok
+        for path, n in ranges.items():
+            if n >= 10:
+                sliced[(th, path.replace(str(HOME), '~'))] = max(sliced[(th, path.replace(str(HOME), '~'))], n)
+    for th in ('main', 'sub'):
+        if tot[(th, 'calls')]:
+            print(f"reread: {th}: {tot[(th, 'calls')]:,} reads returned lines already held, ~{tot[(th, 'tokens')]:,} tokens, "
+                  f"{len({s for (t2, s) in by_sess if t2 == th})} sessions")
+    print("reread: paths read in 10+ ranges by one transcript (thread, most ranges, path):")
+    for (th, p), n in sorted(sliced.items(), key=lambda kv: -kv[1])[:8]:
+        print(f"  {th:4} {n:>4}  {p}")
+    print("reread: paths by repeated tokens (no compaction between):")
+    for p, v in by_path.most_common(12):
+        print(f"  {v:>10,}  {p}")
+    print("reread: sessions by repeated tokens:")
+    for (th, s), v in by_sess.most_common(5):
+        print(f"  {v:>10,}  {th} {s}")
+
+
+def ck_cachespike(since):
+    """Requests that re-wrote a big cached prefix: cache_write over 20k while cache_read fell below half the previous request's
+    context. Cause, first that applies: after a compaction, resume after a usage-limit message (idle over 5 min), idle over 1 h (cache lifetime), idle 5-60 min (the 5-minute
+    lifetime), model switch, tool or system shape changed (api-request shapeHash), else unexplained."""
+    by, top = collections.Counter(), collections.Counter()
+    for f, th in ck_files_since(since):
+        prev, ids, shape, compacted, limited = None, set(), None, False, False
+        for o in ck_fast(f, requests=True):
+            t = o.get('type')
+            if t == 'api-request':
+                shape = o.get('shapeHash')
+                continue
+            if t == 'system' and o.get('subtype') == 'compact_boundary':
+                compacted = True
+                continue
+            m = o.get('message') if t == 'assistant' else None
+            if m and any(isinstance(b, dict) and LIMIT_MSG.search(b.get('text') or '') for b in m.get('content') or []):
+                limited = True
+            u = (m or {}).get('usage')
+            if not u or m.get('id') in ids or m.get('model') == '<synthetic>':
+                continue
+            ids.add(m.get('id'))
+            r, w = u.get('cache_read_input_tokens') or 0, u.get('cache_creation_input_tokens') or 0
+            now = {'ctx': r + w + (u.get('input_tokens') or 0), 'ts': parse_ts(o.get('timestamp')), 'model': m.get('model'), 'shape': shape}
+            if prev and w > 20000 and r < prev['ctx'] / 2 and o.get('timestamp', '') >= since:
+                gap = (now['ts'] - prev['ts']).total_seconds() if now['ts'] and prev['ts'] else 0
+                cause = ('after compaction' if compacted else 'after usage limit' if limited and gap > 300 else 'idle over 1 h' if gap > 3600 else 'idle 5-60 min' if gap > 300
+                         else 'model switch' if now['model'] != prev['model'] else 'shape changed' if now['shape'] != prev['shape'] else 'unexplained')
+                by[(th, cause, 'n')] += 1
+                by[(th, cause, 'w')] += w
+                if cause in ('shape changed', 'unexplained'):
+                    top[(th, cause, ck_sid(f))] += w
+            prev, compacted, limited = now, False, False
+    for th in ('main', 'sub'):
+        for cause in ('after compaction', 'after usage limit', 'idle over 1 h', 'idle 5-60 min', 'model switch', 'shape changed', 'unexplained'):
+            if by[(th, cause, 'n')]:
+                print(f"cachespike: {th} {cause}: {by[(th, cause, 'n')]:,} requests, {by[(th, cause, 'w')]:,} tokens re-written")
+    print("cachespike: sessions by shape-changed or unexplained re-writes:")
+    for (th, cause, s), v in top.most_common(8):
+        print(f"  {v:>11,}  {th} {cause} {s}")
+
+
+
+CHECKS = dict(leftopen=ck_leftopen, nudges=ck_nudges, fanouts=ck_fanouts, askme=ck_askme, subagents=ck_subagents, tasks=ck_tasks, preamble=ck_preamble, blocked=ck_blocked,
+              context=ck_context, repeats=ck_repeats, recipes=ck_recipes, prefix=ck_prefix, reread=ck_reread, cachespike=ck_cachespike)
 
 
 def checks(since=None, which="all"):
@@ -1078,11 +1426,14 @@ def selftest():
         os.chdir(tmp)
         lines = [{"type": "user", "timestamp": now, "message": {"content": t}} for t in
                  ("fix the cart", "<command-name>/clear</command-name>", "key AIza" + "C" * 35)]
+        lines.append({"type": "user", "timestamp": now, "message": {"content": [{"type": "tool_result", "tool_use_id": "q",
+                      "content": 'Your questions have been answered: "Which?"="Blue". You can now continue with these answers in mind.'}]}})
         (PROJECTS / "-demo" / "s3.jsonl").write_text("\n".join(json.dumps(r) for r in lines) + "\n")
         with contextlib.redirect_stdout(io.StringIO()):
             prompts_all(30)
         got = next(Path(tmp).glob("harness-audit-*/prompts.tsv")).read_text().splitlines()
-        assert len(got) == 2 and got[0].endswith("\tfix the cart") and "AIza" not in got[1], got
+        assert len(got) == 3 and got[0].endswith("\tfix the cart") and "AIza" not in got[1], got
+        assert got[2].split("\t")[4] == '[dialog] "Which?"="Blue".', got
     # checks: the record shapes the counts rely on (typed prompt, UserPromptSubmit attachment, tool_use, tool_result error, subagent file)
     with tempfile.TemporaryDirectory() as tmp:
         ROOT, PROJECTS = Path(tmp) / ".claude", Path(tmp) / ".claude" / "projects"
@@ -1095,25 +1446,62 @@ def selftest():
         use = lambda name, inp: {"type": "assistant", "timestamp": now, "message": {"id": "u", "model": "m", "usage": usage,
                                  "content": [{"type": "tool_use", "id": "t", "name": name, "input": inp}]}}
         hook = {"type": "attachment", "timestamp": now, "attachment": {"hookEvent": "UserPromptSubmit", "content": "Context: 90k. if this prompt starts a topic unrelated"}}
-        recs = [said("do the big thing"), hook, use("Agent", {"prompt": "x"}), use("Agent", {"prompt": "x"}), use("Agent", {"prompt": "x"}),
+        syshook = {"type": "attachment", "timestamp": now, "attachment": {"type": "hook_system_message", "hookEvent": "PreToolUse",
+                   "content": "3 agents this prompt: about 5M tokens at 30-day medians per type."}}
+        recs = [said("do the big thing"), hook, syshook, use("Agent", {"prompt": "x"}), use("Agent", {"prompt": "x"}), use("Agent", {"prompt": "x"}),
                 use("Bash", {"command": "git worktree add ../w && cp -Rc vendor ../w/vendor"}), use("Bash", {"command": "ls"}),
                 reply([{"type": "text", "text": "done. Left open: nothing"}]),
                 {"type": "user", "timestamp": now, "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "is_error": True, "content": "Blocked: sleep 30"}]}}]
         (proj / "s4.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n")
         (proj / "s4" / "subagents" / "agent-b.jsonl").write_text(json.dumps(
             {"type": "attachment", "attachment": {"type": "instructions", "files": [{"path": "/x/CLAUDE.md", "type": "User", "content": "abcd"}]}}) + "\n")
+        (proj / "s4" / "subagents" / "agent-c.jsonl").write_text(json.dumps(
+            {"type": "assistant", "timestamp": now, "message": {"id": "c1", "model": "m", "usage": usage, "content": []}}) + "\n")
+        close = lambda i, inp: {"type": "assistant", "timestamp": now, "message": {"id": "d" + i, "model": "m", "usage": usage, "content": [
+            {"type": "tool_use", "id": i, "name": "mcp__notion__notion-update-page", "input": inp}]}}
+        assert done_pages(close("x", {"page_id": "a-b", "command": "update_properties", "properties": {"Status": "Done"}})["message"]["content"][0]) == ["ab"]
+        assert done_pages(close("x", {"page_id": "a", "command": "update_properties", "properties": {"Status": "In Progress"}})["message"]["content"][0]) == []
+        assert done_pages({"type": "tool_use", "name": "mcp__claude_ai_Notion__notion-create-pages", "input": {"pages": [{"properties": {"Status": "Done"}}]}}) == [None]
+        bash = lambda c: {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": c}}
+        pg, db = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+        assert done_pages(bash(f"N=~/.claude/bin/notion; for P in {pg} {pg[:-1]}0; do $N set $P Status=Done; done")) == sorted([pg, pg[:-1] + "0"])
+        assert done_pages(bash(f"~/.claude/bin/notion new {db} 'T' Status=Done -")) == ["tu1"]
+        assert done_pages(bash(f"~/.claude/bin/notion set \"$id\" Status=Done")) == ["tu1"]
+        assert done_pages(bash(f"~/.claude/bin/notion query {db} Status=Done")) == []
+        with (proj / "s4.jsonl").open("a") as fh:
+            fh.write(json.dumps(close("c1", {"page_id": "p1", "command": "update_properties", "properties": {"Status": "Done"}})) + "\n")
+        for t, want in (("about 3\u20136M tokens", 1), ("3-6M", 1), ("Cost: 5 agents, 4M", 1), ("est 5.5M", 1), ("Gemma 3 270M", 0), ("a 400k context", 0)):
+            assert bool(COST_LINE.search(t)) == want, t
         (Path(tmp) / ".claude" / "x").mkdir(exist_ok=True)
         os.chdir(tmp)
         (Path(tmp) / "harness-audit-2026-11-17").mkdir()
-        (Path(tmp) / "harness-audit-2026-11-17" / "prompts.tsv").write_text(now[:16] + "\tp\ts4\t1\tplease ask me the questions\n")
+        (Path(tmp) / "harness-audit-2026-11-17" / "prompts.tsv").write_text(now[:16] + "\tp\ts4\tL1\tinterview me, ask me the questions\n"
+                                                                      + now[:16] + "\tp\ts4\tL9\tplease ask me the questions\n")
+        # prefix, reread, cachespike read compact api-request lines (no space after the colon), as Claude Code writes them
+        para = "Alpha " + "p" * 250
+        ask = lambda i, inp: {"type": "assistant", "timestamp": now, "message": {"id": "q" + i, "model": "m2", "content": [
+            {"type": "tool_use", "id": i, "name": "Read", "input": inp}]}}
+        got = lambda i, text: {"type": "user", "timestamp": now, "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": text}]}}
+        cost = lambda i, u: {"type": "assistant", "timestamp": now, "message": {"id": i, "model": "m2", "usage": u, "content": []}}
+        s5 = [{"type": "api-request-shape", "timestamp": now, "shapeHash": "h1", "shape": {"system": [{"type": "text", "text": "sys"}],
+               "tools": [{"name": "Big", "description": "x" * 400}]}},
+              {"type": "api-request-blob", "hash": "b1", "message": {"role": "system", "content": [{"type": "text", "text": para + "\n\n" + para}]}},
+              ask("r1", {"file_path": "/x/a.md"}), got("r1", "1\tline one\n2\tline two\n3\tline three"),
+              ask("r2", {"file_path": "/x/a.md", "offset": 2, "limit": 2}), got("r2", "2\tline two\n3\tline three"),
+              {"type": "api-request", "timestamp": now, "shapeHash": "h1"}, cost("m1", {"cache_read_input_tokens": 100000}),
+              {"type": "api-request", "timestamp": now, "shapeHash": "h2"}, cost("m2", {"cache_read_input_tokens": 1000, "cache_creation_input_tokens": 60000})]
+        (proj / "s5.jsonl").write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in s5) + "\n")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             checks(now[:10])
         out = buf.getvalue()
+        for want in ("~   108 tok      1  Big", "main     1     256  Alpha ppp", "reread: main: 1 reads returned lines already held",
+                     "cachespike: main shape changed: 1 requests, 60,000 tokens re-written"):
+            assert want in out, (want, out)
         for want in ("leftopen: 1 turns with 5+ tool calls; last text has \"Left open\" 1", "nudges: 1 prompts carried the context line; fired {'topic': 1}",
-                     "fanouts: 1 new turns spawned 3+ agents; with a cost line 0; 5+ agents without one 0", "askme: 1 prompts in 1 sessions",
-                     "preamble: CLAUDE.md (User): median 4 bytes over 1", "blocked: " + now[:10] + " {'main:sleep': 1}",
-                     "context: ('m', '" + now[:10] + "') {'<300k': 6}", "worktree add", "vendor/node_modules copy into worktree"):
+                     "fanouts: 1 new turns spawned 3+ agents; with a cost line 1; 5+ agents without one 0", "askme: 1 prompts in 1 sessions",
+                     "subagents: s4  ", "raw           100", "tasks: 1 sessions closed 1 tasks", "preamble: CLAUDE.md (User): median 4 bytes over 1", "blocked: " + now[:10] + " {'main:sleep': 1}",
+                     "context: ('m', '" + now[:10] + "') {'<300k': 7}", "worktree add", "vendor/node_modules copy into worktree"):
             assert want in out, (want, out)
     print("selftest ok")
 
@@ -1134,6 +1522,8 @@ if __name__ == "__main__":
             prompts_all(next((int(a) for a in args[1:] if a.isdigit()), 30))
         elif args[:1] == ["excerpt"] and len(args) >= 3:
             excerpt(*args[1:4])
+        elif args[:2] == ["scan", "remeasure"]:
+            print("re-measure: no scan run; follow the Re-measure section of this skill")
         elif not args or args[0] == "scan":
             days = next((int(a) for a in args[1:] if a.isdigit()), 30)
             scan(days)

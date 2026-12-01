@@ -1,8 +1,8 @@
 ---
 name: harness-audit
-description: Audit how you work with Claude Code and propose changes to the setup around it. Finds recurring mistakes, repeated work, unreliable or unused harness parts and token cost from local session history. Read-only. Ends with a ranked report and builds nothing. Run it yourself with /harness-audit [days].
+description: Audit how you work with Claude Code and propose changes to the setup around it. Finds recurring mistakes, repeated work, unreliable or unused harness parts and token cost from local session history. Read-only. Ends with a ranked report and builds nothing. Run it yourself with /harness-audit [days], or /harness-audit remeasure to check what an earlier audit built.
 disable-model-invocation: true
-argument-hint: "[days] [--project NAME] [--notes FILE]"
+argument-hint: "[days | remeasure] [--project NAME] [--notes FILE]"
 arguments: [days]
 allowed-tools:
   - Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/collect.py *)
@@ -40,7 +40,7 @@ setup, sends nothing anywhere, and wrote `data.json`, `summary.txt` and, when an
 |---|---|
 | `show KEY [KEY ...]` | One part of `data.json` by dot path: `coverage`, `tokens.by_week_model_thread`, `tokens.top_sessions`, `tokens.by_subagent_type`, `tools`, `skills`, `friction.counts`, `friction.pointers.<kind>`, `sessions`, `setup.instruction_files`, `setup.skills`, `setup.agents`, `setup.settings` |
 | `excerpt FILE LINE [N]` | Up to 30 compact, redacted records around a flagged line |
-| `checks [since] [name]` | Re-run the report's counts in one call (leftopen, nudges, fanouts, askme, preamble, blocked, context, repeats, recipes) for turns after `since` (UTC, e.g. 2026-11-16T12:55); `scan --notes FILE` also puts `session_notes` in `data.json`; `selftest` checks the record shapes |
+| `checks [since] [name]` | Re-run the report's counts in one call (leftopen, nudges, fanouts, askme, subagents, tasks, preamble, blocked, context, repeats, recipes, prefix, reread, cachespike) for turns after `since` (UTC, e.g. 2026-11-16T12:55); `scan --notes FILE` also puts `session_notes` in `data.json`; `selftest` checks the record shapes |
 | `prompts FILE [MAX]` | Up to 60 prompts I typed in one session, redacted |
 | `prompts-all [days]` | Every prompt I typed in the window, all sessions, redacted, one per line in `harness-audit-<date>/prompts.tsv`; read it with Read in slices or grep it. This is the main source for A, B and F |
 
@@ -203,3 +203,19 @@ Read-only except the report folder. Do not create, install, enable or edit skill
 scripts, hooks, settings, memory or instruction files, and do not apply a fix a
 command or skill proposes. End in chat with the report path, the top five
 findings in one line each, then every other roadmap item in one line each. Build nothing until I name one.
+
+## Re-measure
+
+`/harness-audit remeasure`, or a `Due:` line from the toolkit's `reminders` hook (a row in `~/.claude/reminders.tsv` dated
+for the re-measure). It checks what an earlier audit built; it skips the scan and writes only the files named here.
+
+1. Read the newest `harness-audit-*/report.md` (the section that lists what to build, with its baselines and the result that
+   means revert) and any earlier `remeasure*.md` beside it.
+2. Free counts first: `collect.py checks <build time, UTC>` for each count the report used as a baseline. Compare each to its
+   baseline and to the result that means revert.
+3. Replays cost money: state the cost and wait for my yes before running one.
+4. Write `remeasure-<date>.md` beside the report: one row per built item (measure, result, source). Fix a small failure at
+   once, re-run its check and say so; a large one goes to me as a choice.
+5. Delete the reminder row or move its date.
+
+When a build from a report lands, add one `reminders.tsv` row per re-measure date the report names.

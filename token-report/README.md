@@ -13,6 +13,8 @@ Shows where Claude Code's tokens go, read from the session transcripts under `~/
                                      # which tools fill the main context; call counts of tools, skills and subagents
     token-report skills [--days N]   # every installed skill with its description size and how often it ran (default 30 days)
     token-report repos [--days N]    # input and output tokens per project folder and per day
+    token-report tasks [days]        # tokens per closed Notion task (default 30 days): the weighted tokens of each session that
+                                     # set a task's Status to Done, split equally among the tasks it closed (Notion MCP update-page calls)
     token-report hook [--over K]     # UserPromptSubmit hook, see below
     token-report self-test           # proves the counting on a scratch transcript
     subagent-cost <session id or subagents dir>   # tokens per subagent, grouped by agent type
