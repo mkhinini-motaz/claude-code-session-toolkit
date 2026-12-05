@@ -1,6 +1,6 @@
 # claude-code-session-toolkit
 
-Know what Claude Code costs per session and per subagent, and cut it. These are 21 small tools from my daily Claude Code setup, one folder per tool, each installable on its own.
+Know what Claude Code costs per session and per subagent, and cut it. These are 21 small tools from my daily Claude Code setup, one folder per tool, each installable on its own. Claude Code wrote the scripts; I decide what to measure and what to change.
 
 ## What they showed on my own sessions
 
