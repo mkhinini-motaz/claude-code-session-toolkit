@@ -22,7 +22,15 @@ check() { # expected-exit expected-text(or "") args...
 }
 agent "$T/s1/subagents" a1 null 45; agent "$T/s1/subagents" a2 true 90
 check 1 "a1 worker" --once "$T/s1/subagents" 30
-check 1 "a1 worker" "$T/s1/subagents" 30           # the watcher exits on a stuck agent
+ago "$T/s1.jsonl" 1
+timeout 3 "$W" "$T/s1/subagents" 30 >/dev/null 2>&1  # a1 was already silent at start (stopped earlier)
+[ $? = 124 ] || { echo "FAIL watcher exited on an agent already silent when it started"; fail=1; }
+agent "$T/s5/subagents" e1 null 45; agent "$T/s5/subagents" e2 null 1; ago "$T/s5.jsonl" 1
+"$W" "$T/s5/subagents" 30 > "$T/s5.out" 2>&1 & pid=$!
+sleep 2; ago "$T/s5/subagents/agent-e2.jsonl" 40  # e2 goes silent after the start
+for i in 1 2 3 4 5 6 7 8; do kill -0 $pid 2>/dev/null || break; sleep 1; done
+kill $pid 2>/dev/null
+{ grep -q "e2 worker" "$T/s5.out" && ! grep -q "e1 worker" "$T/s5.out"; } || { echo "FAIL watcher should flag e2 only: $(cat "$T/s5.out")"; fail=1; }
 agent "$T/s2/subagents" b1 true 5; agent "$T/s2/subagents" b2 null 900
 check 0 "" --once "$T/s2/subagents" 30             # finished and long-dead agents are not stuck
 agent "$T/s3/subagents" c1 null 2; ago "$T/s3.jsonl" 800

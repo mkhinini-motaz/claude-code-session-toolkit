@@ -11,7 +11,8 @@ import fcntl, json, os, sys, tempfile
 MEDIANS = {"worker": 4.6, "general-purpose": 0.7, "Explore": 0.4, "fork": 14.0}
 OTHER = 2.5
 STEPS = (3, 5, 10, 15, 20)
-WAKE = ("<task-notification", "<agent-message")
+# Hand-backs also arrive as "Another Claude session sent a message: <agent-message ...".
+WAKE = ("<task-notification", "<agent-message", "Another Claude session sent a message:")
 
 
 def handle(ev, tmp):
@@ -56,6 +57,7 @@ def self_test():
         assert handle(agent, d) is None  # counter was reset
         handle({**base, "hook_event_name": "UserPromptSubmit", "prompt": "<task-notification>\n<task-id>x"}, d)
         handle({**base, "hook_event_name": "UserPromptSubmit", "prompt": '<agent-message from="a">'}, d)
+        handle({**base, "hook_event_name": "UserPromptSubmit", "prompt": 'Another Claude session sent a message: <agent-message from="a">'}, d)
         assert handle(agent, d) is None and handle(agent, d)["systemMessage"].startswith("3 agents")  # wake-ups keep the count
         handle({**base, "hook_event_name": "UserPromptSubmit", "prompt": "next"}, d)
         import concurrent.futures as cf  # parallel calls of one message: no count lost
