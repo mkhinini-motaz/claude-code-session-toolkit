@@ -97,6 +97,27 @@ The four skills are `SKILL.md` folders, a format Codex, Cursor, GitHub Copilot, 
 
 The root `plugin.json` follows the [Agent Plugins](https://github.com/agentplugins/agent-plugins-spec/blob/main/spec/1.1.0.md) standard (1.1.0), so clients that load it can install this as a plugin. The list at https://agent-plugins.org/compatible-clients names Cursor, GitHub Copilot, ChatGPT & Codex, Kiro, Hermes Agent, OpenClaw, Grok Bot, NanoClaw, OpenHands, Perplexity Computer and Google Antigravity. I have not tested it in any of them, since none is installed here. Claude Code keeps using `.claude-plugin/`.
 
+## Measurements
+
+What these tools and settings changed in my own setup, measured on my session transcripts.
+
+- Up to 32% fewer main-thread tokens by compacting at 300k tokens instead of 400k, and up to 30% fewer subagent tokens at 200k (a replay of my transcripts, so upper bounds).
+- 13% lower cost from two plugins for terse answers and minimal code, in a blind A/B test of 16 runs with the same graded quality.
+- 44% smaller rules files across 10 repositories: I moved narrative into notes that load on demand, and a hook blocks any file over 40,000 bytes.
+- About 9% less starting context: skills unused for 30 days show by name only, which saves about 6k tokens a session.
+- A token report from my transcripts showed that subagents used 65% of input tokens. In one session, 221 agent wake-ups made up 70% of the main thread, so I now limit large fan-outs.
+- I re-measure each change about two weeks after it ships. On 1 December:
+  - a Notion CLI served 98% of page reads;
+  - scripted browser checks cut browser-tool calls from 1,792 to 49 per 14 days;
+  - a command-line Apify client replaced its connector entirely.
+- The same re-measure found two misses, now fixed:
+  - A hook that warns before large fan-outs fired on only 28 of 44, because agent wake-ups reset its count. On the same five fan-outs its estimate went from 1.7–6.2 times too low to 0.6–2.2 times.
+  - Worker agents polled running jobs with `sleep`, which the harness blocked 50 times in 11 days. A `bg wait` command replaces it.
+- An eval suite scores my advisor agents' answers ([founder-advisors](https://github.com/mkhinini-motaz/founder-advisors)) against a checklist, next to a baseline without the advisor.
+- Two popular tools didn't fit my setup. That says nothing against them, and many people use both:
+  - [rtk](https://github.com/rtk-ai/rtk) compresses command output. On 250 of my real commands it saved 0.1% of input tokens.
+  - [OmniRoute](https://github.com/cheaper-inference/OmniRoute) runs Claude Code on free models. Their rate limits stopped my full sessions, and some free tiers train on prompts, which rules them out for my private code.
+
 ## Notes
 
 - The tools were built with Claude Code.
