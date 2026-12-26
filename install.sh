@@ -12,7 +12,7 @@ case "$DEST" in *'"'*|*\\*) echo "CLAUDE_HOME must not contain \" or \\"; exit 2
 # how the hook commands name DEST: quoted (inside the JSON string) when it holds anything but plain path characters
 REF="$DEST"; case "$DEST" in *[!A-Za-z0-9_./-]*) REF="\\\"$DEST\\\"" ;; esac
 REF=$(printf '%s' "$REF" | sed 's/[&|\\]/\\&/g') # escaped for the sed replacement below
-TOOLS="token-report notes bg reap-dev-servers agent-watch compact-restore code-audit plain-prose harness-audit notion img-shrink browse apify status-line agent-cost-line worker-agent notion-task-pages reminders commit emu check-16kb"
+TOOLS="token-report notes bg reap-dev-servers agent-watch compact-restore code-audit plain-prose harness-audit notion img-shrink browse apify status-line agent-cost-line heavy-job-guard worker-agent notion-task-pages reminders commit emu check-16kb"
 
 # tool -> "source|target" lines (target relative to $DEST)
 files() {
@@ -29,6 +29,7 @@ files() {
     compact-restore)  echo "compact-restore/compact-restore.py|hooks/compact-restore.py" ;;
     status-line)      echo "status-line/statusline-command.sh|statusline-command.sh"; echo "status-line/statusline-price-fit|bin/statusline-price-fit" ;;
     agent-cost-line)  echo "agent-cost-line/agent-cost-line.py|hooks/agent-cost-line.py" ;;
+    heavy-job-guard)  echo "heavy-job-guard/heavy-job-guard.py|hooks/heavy-job-guard.py" ;;
     worker-agent)     echo "worker-agent/worker.md|agents/worker.md" ;;
     reminders)        echo "reminders/reminders.py|hooks/reminders.py" ;;
     commit)           echo "commit/commit|bin/commit" ;;
@@ -50,7 +51,8 @@ snippet() {
     agent-watch)  echo '{ "hooks": { "PostToolUse": [ { "matcher": "Agent", "hooks": [ { "type": "command", "command": "~/.claude/hooks/agent-watch-remind.sh" } ] } ] } }' ;;
     compact-restore) echo '{ "hooks": { "SessionStart": [ { "matcher": "compact", "hooks": [ { "type": "command", "command": "python3 ~/.claude/hooks/compact-restore.py" } ] } ] } }' ;;
     status-line)  echo '{"statusLine": {"type": "command", "command": "bash ~/.claude/statusline-command.sh", "refreshInterval": 10}}' ;;
-    agent-cost-line) echo '{ "hooks": { "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "~/.claude/hooks/agent-cost-line.py" } ] } ], "PreToolUse": [ { "matcher": "Agent", "hooks": [ { "type": "command", "command": "~/.claude/hooks/agent-cost-line.py" } ] } ] } }' ;;
+    agent-cost-line) echo '{ "hooks": { "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "~/.claude/hooks/agent-cost-line.py" } ] } ], "PreToolUse": [ { "matcher": "Agent|Workflow", "hooks": [ { "type": "command", "command": "~/.claude/hooks/agent-cost-line.py" } ] } ] } }' ;;
+    heavy-job-guard) echo '{ "hooks": { "PreToolUse": [ { "matcher": "Bash", "hooks": [ { "type": "command", "command": "~/.claude/hooks/heavy-job-guard.py" } ] } ] } }' ;;
     reminders)    echo '{ "hooks": { "SessionStart": [ { "matcher": "startup|clear", "hooks": [ { "type": "command", "command": "python3 ~/.claude/hooks/reminders.py", "timeout": 5 } ] } ] } }' ;;
     img-shrink)   echo '{ "hooks": { "PreToolUse": [ { "matcher": "Read", "hooks": [ { "type": "command", "command": "~/.claude/hooks/img-shrink.sh", "timeout": 10 } ] } ], "PostToolUse": [ { "matcher": "Read", "hooks": [ { "type": "command", "command": "~/.claude/hooks/img-shrink.sh", "timeout": 10 } ] } ] } }' ;;
   esac

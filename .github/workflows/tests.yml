@@ -28,7 +28,7 @@ jobs:
           sh bg/bg --self-test
           bash tests/install.test.sh
           bash status-line/tests/price-fit.test.sh
-          for t in notion/notion notion/notion-push img-shrink/img-shrink.py apify/apify agent-cost-line/agent-cost-line.py commit/commit token-report/subagent-cost; do python3 $t --self-test; done
+          for t in notion/notion notion/notion-push img-shrink/img-shrink.py apify/apify agent-cost-line/agent-cost-line.py heavy-job-guard/heavy-job-guard.py commit/commit token-report/subagent-cost; do python3 $t --self-test; done
           for t in notes/notes token-report/token-report reap-dev-servers/reap-dev-servers skills/plain-prose/check.py; do python3 $t self-test; done
           python3 -I skills/harness-audit/scripts/collect.py selftest
           python3 emu/ui.py self-test

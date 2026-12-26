@@ -1,6 +1,6 @@
 # claude-code-session-toolkit
 
-Know what Claude Code costs per session and per subagent, and cut it. These are 21 small tools from my daily Claude Code setup, one folder per tool, each installable on its own. Claude Code wrote the scripts; I decide what to measure and what to change.
+Know what Claude Code costs per session and per subagent, and cut it. These are 22 small tools from my daily Claude Code setup, one folder per tool, each installable on its own. Claude Code wrote the scripts; I decide what to measure and what to change.
 
 ## What they showed on my own sessions
 
@@ -16,6 +16,7 @@ I measure each change to my setup on my session transcripts. A few results:
 - My `agent-cost-line` estimates had run 1.7 to 6.2 times low, because every subagent wake-up reset its count.
 - After the fix they run 0.6 to 2.2 times the measured cost.
 - Claude Code blocked `sleep N; tail` polls 50 times in 11 days, all from worker agents. `bg wait` replaces them with one call.
+- With several sessions open, only 44 of 363 heavy jobs in 30 days started within an hour of a message to another session. `heavy-job-guard` now makes the model ask first.
 
 ## The tools
 
@@ -23,9 +24,9 @@ I measure each change to my setup on my session transcripts. A few results:
 
 | Tool | What it does |
 | --- | --- |
-| [`token-report/`](token-report/) | Shows where tokens go from your session transcripts: by project, model, session and subagent. Includes `subagent-cost` and an optional per-prompt hook. |
+| [`token-report/`](token-report/) | Shows where tokens go from your session transcripts: by project, model, session and subagent. Includes `subagent-cost` and an optional hook that tells Claude the context size and plan limits on each prompt. |
 | [`status-line/`](status-line/) | A Claude Code status line: model, context against the compact window, session time, cost, 5h and 7d plan limits with pace, git state, running subagents. `statusline-price-fit` re-measures its subagent prices. |
-| [`agent-cost-line/`](agent-cost-line/) | A hook that warns with an estimated token total when one prompt starts its 3rd, 5th, 10th, 15th and 20th subagent. |
+| [`agent-cost-line/`](agent-cost-line/) | A hook that warns with an estimated token total when one prompt starts its 3rd, 5th, 10th, 15th and 20th subagent, and on every Workflow run. |
 | [`agent-watch/`](agent-watch/) | Wakes the main thread when a background subagent is stuck. A script, a hook and a test. |
 
 **Keep the context small**
@@ -43,6 +44,7 @@ I measure each change to my setup on my session transcripts. A few results:
 | --- | --- |
 | [`bg/`](bg/) | Starts background processes with PID files and logs in the session scratchpad, and stops them by name. `bg wait` waits for one in a single call. |
 | [`reap-dev-servers/`](reap-dev-servers/) | Stops Metro, `next dev` and jest processes that sessions left running, at session start. |
+| [`heavy-job-guard/`](heavy-job-guard/) | For several sessions on one machine: before a full test suite or a build, a hook names the other busy sessions and refuses once, so the model asks them first. |
 | [`reminders/`](reminders/) | A SessionStart hook that shows dated reminders from a TSV file, per folder. |
 | [`commit/`](commit/) | A path-scoped `git commit` for shared trees: stages only the paths you name, adds the Claude trailers, and checks the committed files. |
 
@@ -113,6 +115,10 @@ What these tools and settings changed in my own setup, measured on my session tr
 - The same re-measure found two misses, now fixed:
   - A hook that warns before large fan-outs fired on only 28 of 44, because agent wake-ups reset its count. On the same five fan-outs its estimate went from 1.7–6.2 times too low to 0.6–2.2 times.
   - Worker agents polled running jobs with `sleep`, which the harness blocked 50 times in 11 days. A `bg wait` command replaces it.
+- The audits of 22 and 25 December added three findings:
+  - A new model version had no compaction window of its own, so it fell back to the global 600k, and one session grew to 418k. The `token-report` hook now warns about it.
+  - Compacting at 200k instead of 300k would cost more than it saves in the main thread, by an estimate from 30 days of transcripts. I dropped that test.
+  - The audit's own checks were slow and partly wrong. All 26 now take about 25 seconds, where 16 took 199, and two counting faults are fixed.
 - An eval suite scores my advisor agents' answers ([founder-advisors](https://github.com/mkhinini-motaz/founder-advisors)) against a checklist, next to a baseline without the advisor.
 - Two popular tools didn't fit my setup. That says nothing against them, and many people use both:
   - [rtk](https://github.com/rtk-ai/rtk) compresses command output. On 250 of my real commands it saved 0.1% of input tokens.

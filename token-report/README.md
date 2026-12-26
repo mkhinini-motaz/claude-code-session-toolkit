@@ -24,7 +24,7 @@ Input tokens are everything a call reads: fresh input plus cache reads and cache
 
 ## Hook (optional)
 
-`token-report hook` prints the context size on every prompt. Past K thousand tokens (default 300) it reminds Claude to keep a scratchpad state file current (done, decisions, next, what failed and why, files touched) before auto-compaction. It also adds a short nudge for a prompt with a very large paste, a key-shaped string, a "do it all" request, or a long session that changes topic. It never blocks. Add to `~/.claude/settings.json`:
+`token-report hook` prints the context size on every prompt. Past K thousand tokens (default 300) it reminds Claude to keep a scratchpad state file current (done, decisions, next, what failed and why, files touched) before auto-compaction. It also adds a short nudge for a prompt with a very large paste, a key-shaped string, a "do it all" request, or a long session that changes topic. With this toolkit's `status-line` installed, it adds the 5-hour and weekly plan limits next to an even pace, and advice when the week runs ahead of it or a limit is near. It also warns when other models have their own `autoCompactWindow` in `settings.json` and the current one does not: a new model version then compacts at the global value without a word. It never blocks. Add to `~/.claude/settings.json`:
 
     { "hooks": { "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "~/.claude/bin/token-report hook" } ] } ] } }
 

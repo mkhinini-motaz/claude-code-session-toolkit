@@ -195,8 +195,8 @@ def report(s, days):
                 print(f'  {name[:36]:36} {n:6,}')
 
 
-def last_context(path):
-    """The context size of the transcript's last API call, read from its tail only."""
+def last_context(path, with_model=False):
+    """The context size of the transcript's last API call (and its model), read from its tail only."""
     with open(path, 'rb') as f:
         f.seek(max(0, os.path.getsize(path) - 2_000_000))
         lines = f.read().decode(errors='replace').splitlines()
@@ -209,8 +209,49 @@ def last_context(path):
         if d.get('type') == 'assistant' and u:
             ctx = u.get('input_tokens', 0) + u.get('cache_read_input_tokens', 0) + u.get('cache_creation_input_tokens', 0)
             if ctx:
-                return ctx
-    return 0
+                return (ctx, d['message'].get('model') or '') if with_model else ctx
+    return (0, '') if with_model else 0
+
+
+def no_window(model, path=os.path.expanduser('~/.claude/settings.json')):
+    """A warning when settings.json gives other models their own compaction window but not this one: a new model version
+    then falls back to the global value without a word. Silent when no model has its own window."""
+    try:
+        s = json.load(open(path))
+        per = s.get('modelSettings') or {}
+        if not any('autoCompactWindow' in v for v in per.values()) or 'autoCompactWindow' in per.get(model, {}):
+            return ''
+    except (OSError, ValueError, AttributeError, TypeError):
+        return ''
+    if not model.startswith('claude-') or 'haiku' in model:
+        return ''
+    return (f' {model} has no autoCompactWindow under modelSettings in ~/.claude/settings.json, so it compacts at the global '
+            f'{s.get("autoCompactWindow", "default")}: tell the user once.')
+
+
+LIMITS = os.path.join(os.environ.get('SL_STATE') or os.path.expanduser('~/.claude/statusline-usage'), 'limits-history')
+
+
+def limits(path=None, now=None):
+    """One line on the plan limits from the newest reading of this toolkit's status-line, with advice when the week runs
+    ahead of an even pace. '' when there is no reading, or it is old."""
+    now = now or time.time()
+    try:
+        t, p5, p7, r5, r7 = [float(x) for x in open(path or LIMITS).read().split('\n')[-2].split()[:5]]
+    except (OSError, ValueError, IndexError):
+        return ''
+    if r7 <= now or now - t > 6 * 3600:  # the week has reset, or no session has reported for hours
+        return ''
+    p5 = p5 if r5 > now else 0
+    even = 100 * (1 - (r7 - now) / 604800)
+    line = (f' Limits: 5-hour {p5:.0f}%, week {p7:.0f}% (resets {time.strftime("%a %d %b %H:%M", time.localtime(r7))}), '
+            f'even pace {even:.0f}%.')
+    if max(p5, p7) >= 90:
+        line += (' A limit is near: start no agent, commit what is proven, bring the state file up to date, then tell the '
+                 'user what is left and when the limit resets.')
+    elif p7 > even + 10:
+        line += ' Ahead of pace: ask before a fan-out of 3 or more agents.'
+    return line
 
 
 # Costly habits the hook nudges about: a huge paste, a key pasted into chat, "do all" with no budget, and
@@ -260,9 +301,9 @@ def hook(over):
     if not isinstance(p, dict):
         return
     try:
-        ctx = last_context(p['transcript_path'])
+        ctx, model = last_context(p['transcript_path'], with_model=True)
     except (OSError, KeyError, TypeError):  # first prompt: no transcript yet, the nudges still apply
-        ctx = 0
+        ctx, model = 0, ''
     # the topic nudge fires once per session: a marker file per session id (state dir, else the temp dir)
     sid = p.get('session_id') or ''
     marker = os.path.join(STATE, f'topic-nudge-{re.sub(r"[^A-Za-z0-9-]", "", sid)}') if sid else ''
@@ -275,8 +316,8 @@ def hook(over):
             pass
     tips = ' '.join(notes)
     if not ctx:
-        if tips:
-            print(tips)
+        if (limits() + ' ' + tips).strip():
+            print((limits() + ' ' + tips).strip())
         return
     st = ''
     if ctx >= over * 1000:
@@ -287,7 +328,7 @@ def hook(over):
               f' No state file yet: write /private/tmp/claude-{os.getuid()}/{slug}/{sid}/scratchpad/state.md')
     note = (' Auto-compaction is near: keep the scratchpad state file (done, decisions, next, what failed and why, files touched) '
             'current so it loses nothing.' + st) if ctx >= over * 1000 else ''
-    print(f'Context: {ctx // 1000}k tokens.{note}' + (f' {tips}' if tips else ''))
+    print(f'Context: {ctx // 1000}k tokens.{limits()}{no_window(model)}{note}' + (f' {tips}' if tips else ''))
 
 
 def transcripts(days):
@@ -528,6 +569,20 @@ def self_test():
         rows = tasks_mode(1, d)
         assert set(rows) == {'aaaa1111', 'bbbb2222'} and rows['aaaa1111'][1] == 2 and rows['aaaa1111'][2] == 'Fix cart', dict(rows)
         assert abs(rows['bbbb2222'][0] - 4 * 150 / 2) < 1e-6 and abs(rows['aaaa1111'][0] - (4 * 150 / 2 + 150)) < 1e-6, dict(rows)
+    f = os.path.join(tempfile.mkdtemp(), 's.json')
+    open(f, 'w').write('{"autoCompactWindow": 600000, "modelSettings": {"claude-a-1": {"autoCompactWindow": 300000}, "claude-a-2": {"effortLevel": "high"}}}')
+    assert no_window('claude-a-1', f) == '' and '600000' in no_window('claude-a-2', f) and 'claude-new-9' in no_window('claude-new-9', f)
+    assert no_window('claude-haiku-9', f) == no_window('<synthetic>', f) == no_window('claude-a-2', '/nope') == ''
+    open(f, 'w').write('{"autoCompactWindow": 600000}')
+    assert no_window('claude-a-1', f) == ''  # nobody has a window of their own: nothing to miss
+    now = 1_800_000_000  # the limits line: the week resets in 4 days, so an even pace is 43%
+    def lim(p5, p7, age=60, left=4 * 86400):
+        f = os.path.join(tempfile.mkdtemp(), 'h')
+        open(f, 'w').write(f'{now - age} {p5} {p7} {now + 3600} {now + left} {now - age}\n')
+        return limits(f, now)
+    assert 'week 40%' in lim(10, 40) and 'even pace 43%' in lim(10, 40) and 'pace:' not in lim(10, 40), lim(10, 40)
+    assert 'Ahead of pace' in lim(10, 60) and 'A limit is near' in lim(92, 40) and 'A limit is near' in lim(5, 95)
+    assert lim(10, 60, age=7 * 3600) == '' and lim(10, 60, left=-5) == '' and limits('/nope', now) == ''
     print('self-test passed')
 
 
