@@ -9,9 +9,10 @@
   collect.py show KEY [KEY2 ...]    print one part of the newest data.json (dot path, e.g. tokens.by_week)
   collect.py excerpt FILE LINE [N]  print up to N (max 30) compact, redacted records around a line
   collect.py prompts FILE [MAX]     print up to MAX (max 60) prompts the user typed in one session, redacted
-  collect.py checks [since] [name]  re-run the report's counts (leftopen nudges fanouts askme subagents tasks preamble blocked context repeats
-                                    recipes prefix reread cachespike) for turns after `since` (UTC prefix, e.g. 2026-11-16T12:55; default 30 days ago);
-                                    askme reads prompts.tsv from the newest harness-audit-* folder. Prints; writes nothing
+  collect.py checks [since] [name]  re-run the report's counts for turns after `since` (UTC prefix, e.g. 2026-11-16T12:55; default 30 days
+                                    ago); a name alone works too. Names: the CHECKS table near the end. askme reads prompts.tsv from the
+                                    newest harness-audit-* folder; changelog, workflows and denials also write a file into it; selftests
+                                    runs other programs, so only by name
   collect.py prompts-all [days]     every prompt typed in the last N days (default 30), all main sessions, redacted,
                                     one per line (time, project, session, line, first 600 chars) in
                                     <project root>/harness-audit-<date>/prompts.tsv; prints the path and counts
@@ -22,6 +23,7 @@ so a run injected into the skill cannot abort it. Nothing leaves this machine.
 import collections, statistics
 import datetime as dt
 import html
+import importlib.util
 import json
 import os
 import re
@@ -61,6 +63,27 @@ def take_flags(args):
             i += 1
     PROJECT = PROJECT or os.environ.get("HARNESS_AUDIT_PROJECT") or None
     return rest
+
+
+def audit_key(p):
+    m = re.fullmatch(r"harness-audit-(\d{4}-\d{2}-\d{2})(?:-(\d+))?", p.name)
+    return (m.group(1), int(m.group(2) or 1)) if m else None
+
+
+def audit_folders(root=None):
+    """Audit folders, oldest first: by date, then by -N (no suffix = 1)."""
+    return sorted((p for p in (root or project_root()).glob("harness-audit-*") if p.is_dir() and audit_key(p)), key=audit_key)
+
+
+def audit_current(root=None, new=False):
+    """Today's newest audit folder (not created); new=True: the folder a fresh scan writes (-2, -3 once report.md exists)."""
+    root = root or project_root()
+    base = f"harness-audit-{dt.date.today().isoformat()}"
+    today = [p for p in audit_folders(root) if audit_key(p)[0] == dt.date.today().isoformat()]
+    cur = today[-1] if today else root / base
+    if new and (cur / "report.md").exists():
+        cur = root / f"{base}-{audit_key(cur)[1] + 1}"
+    return cur
 
 
 def project_root():
@@ -176,11 +199,13 @@ def scan(days):
         if len(pointers[kind]) < MAX_POINTERS:
             pointers[kind].append({"file": str(path.relative_to(PROJECTS)), "line": line})
 
+    seen_all = set()
+    cov.setdefault("requests_copied", 0)
     for path in files:
         sub = "subagents" in path.parts
         cov["files_subagent" if sub else "files_main"] += 1
         cov["bytes"] += path.stat().st_size
-        sid = path.parent.parent.name if sub else path.stem
+        sid = ck_sid(str(path)) if sub else path.stem  # Workflow agents sit in subagents/workflows/wf_*/ (4 Dec 2026)
         s = sessions.setdefault(sid, {"file": None, "title": None, "project": None, "requests": 0, "prompts": 0,
                                       "tokens": collections.Counter(), "subagent_tokens": collections.Counter(),
                                       "edits": collections.Counter(), "reads": 0, "writes": 0, "max_error_streak": 0,
@@ -248,7 +273,10 @@ def scan(days):
                         seen.add(key)
                         if not isinstance(usage, dict):
                             cov["requests_without_usage"] += 1
+                        elif key in seen_all:  # a branched or resumed session copies its parent's records (22 Dec 2026)
+                            cov["requests_copied"] += 1
                         else:
+                            seen_all.add(key)
                             got = {"input": usage.get("input_tokens") or 0,
                                    "cache_write": usage.get("cache_creation_input_tokens") or 0,
                                    "cache_read": usage.get("cache_read_input_tokens") or 0,
@@ -384,7 +412,7 @@ def scan(days):
     rows.sort(key=lambda r: -r["rank_weight"])
 
     setup = scan_setup(skills_called, slash, agents)
-    out = project_root() / f"harness-audit-{dt.date.today().isoformat()}"
+    out = audit_current(new=True)
     out.mkdir(exist_ok=True)
     insights = ROOT / "usage-data" / "report.html"
     if insights.exists():
@@ -518,7 +546,7 @@ def scan_setup(skills_called, slash, agents):
     plugins = ROOT / "plugins"
     return {"project_folder": str(cwd), "instruction_files": files, "skills": skills, "agents": defined,
             "plugin_skill_files_on_disk": sum(1 for _ in plugins.glob("**/skills/*/SKILL.md")) if plugins.exists() else 0,
-            "settings": settings, "mcp_servers_configured": sorted(servers), "insights_report": None}
+            "settings": settings, "settings_values": ck_settings_values(), "claude_json_keys": ck_claude_json_keys(), "mcp_servers_configured": sorted(servers), "insights_report": None}
 
 
 def summarise(d, out):
@@ -595,7 +623,7 @@ def summarise(d, out):
 
 
 def show(keys):
-    newest = sorted(project_root().glob("harness-audit-*/data.json"))
+    newest = [p / "data.json" for p in audit_folders() if (p / "data.json").exists()]
     if not newest:
         print("no data.json here; run: collect.py scan")
         return
@@ -684,7 +712,7 @@ def dialog_answers(rec):
 def prompts_all(days=30):
     """Every typed prompt of the window in one file, so a whole-history read is one command, not a script per audit."""
     cutoff = dt.datetime.now().timestamp() - int(days) * 86400
-    out = project_root() / f"harness-audit-{dt.date.today().isoformat()}"
+    out = audit_current()
     out.mkdir(exist_ok=True)
     rows = 0
     with (out / "prompts.tsv").open("w") as dest:
@@ -733,8 +761,7 @@ def session_notes(path=None):
 
 
 def ck_records(path):
-    with open(path, errors='replace') as fh:
-        yield from ck_lines(fh)
+    yield from ck_fast(path)  # 25 Dec 2026: parsing the api-request copies too made 20 checks take 199 s
 
 
 def ck_lines(fh):
@@ -745,12 +772,21 @@ def ck_lines(fh):
             pass
 
 
+CK_CUT = None  # epoch seconds, set per check by `checks`: a transcript last written before it holds nothing after SINCE
+
+
+def ck_cut(since):
+    t = parse_ts(since[:16] + ('' if len(since) > 10 else 'T00:00') + '+00:00') if since else None
+    return t.timestamp() if t else None
+
+
 def ck_mains():
-    return [str(p) for p in PROJECTS.glob('*/*.jsonl') if in_project(p)]
+    return [str(p) for p in PROJECTS.glob('*/*.jsonl') if in_project(p) and (not CK_CUT or p.stat().st_mtime >= CK_CUT)]
 
 
 def ck_subs():
-    return [str(p) for p in PROJECTS.glob('*/*/subagents/*.jsonl') if in_project(p)]
+    return [str(p) for g in ('*/*/subagents/*.jsonl', '*/*/subagents/workflows/*/*.jsonl')  # the second: Workflow agents
+            for p in PROJECTS.glob(g) if in_project(p) and (not CK_CUT or p.stat().st_mtime >= CK_CUT)]
 
 
 def ck_prompt_text(o):
@@ -766,16 +802,37 @@ def ck_prompt_text(o):
     return s
 
 
+CK_WAKE = re.compile(r'\s*(?:<task-notification|<agent-message|Another Claude session sent a message:)')
+CK_TASK_ID = re.compile(r'(?:ID|agentId|Task ID|task_id)[:=]\s*"?([a-z0-9]{8,20})')
+
+
 def ck_turns(since):
-    """Main-thread turns after SINCE: prompt, UserPromptSubmit hook output, assistant texts, tool names."""
+    """Main-thread turns after SINCE: prompt, UserPromptSubmit hook output, assistant texts, tool names, agents as (type, wake-ups
+    before it), `wrong`: wake-ups by a task started before a reply that said "Running: none". A wake-up or a compaction summary
+    continues the turn, as agent-cost-line.py counts it (22 Dec 2026: both were counted as new prompts)."""
     for f in ck_mains():
-        cur = None
+        cur, started, none_at = None, {}, None
         for o in ck_records(f):
+            c = (o.get('message') or {}).get('content') if o.get('type') == 'user' else None
+            if isinstance(c, list):
+                for b in c:
+                    if isinstance(b, dict) and b.get('type') == 'tool_result':
+                        for i in CK_TASK_ID.findall(result_text(b)):
+                            started.setdefault(i, o.get('timestamp', ''))
+                c = ' '.join(x.get('text', '') for x in c if isinstance(x, dict) and x.get('type') == 'text')
+            if cur and isinstance(c, str) and (CK_WAKE.match(c) or 'This session is being continued' in c[:600]):
+                i = re.search(r'<task-id>([^<]+)|from="([^"]+)', c)
+                if CK_WAKE.match(c):
+                    cur['wakes'] += 1
+                    cur['wrong'] += bool(none_at and i and started.get(i.group(1) or i.group(2), '9') < none_at)
+                none_at = None
+                continue
             p = ck_prompt_text(o)
             if p is not None:
                 if cur and cur['ts'] >= since:
-                    yield cur
-                cur = {'f': f, 'ts': o.get('timestamp', ''), 'p': p, 'hook': '', 'texts': [], 'tools': [], 'sysmsg': []}
+                    yield dict(cur, end=o.get('timestamp', ''))
+                none_at = None
+                cur = {'f': f, 'ts': o.get('timestamp', ''), 'p': p, 'hook': '', 'texts': [], 'tools': [], 'sysmsg': [], 'end': '9', 'wakes': 0, 'agents': [], 'wrong': 0}
             elif cur is None:
                 continue
             elif o.get('type') == 'attachment' and (o.get('attachment') or {}).get('hookEvent') == 'UserPromptSubmit':
@@ -786,14 +843,18 @@ def ck_turns(since):
                 for b in o['message'].get('content', []):
                     if b.get('type') == 'text':
                         cur['texts'].append(b['text'])
+                        none_at = o.get('timestamp', '') if re.search(r'\bRunning\b\**:\**\s*(?:none|nothing)', b['text'], re.I) else None
                     elif b.get('type') == 'tool_use':
                         cur['tools'].append(b['name'])
+                        if b['name'] == 'Agent':
+                            cur['agents'].append(((b.get('input') or {}).get('subagent_type') or 'general-purpose', cur['wakes']))
         if cur and cur['ts'] >= since:
             yield cur
 
 
 def ck_leftopen(since):
     n = ok = earlier = 0
+    misses = []
     for t in ck_turns(since):
         if len(t['tools']) < 5:
             continue
@@ -801,8 +862,12 @@ def ck_leftopen(since):
         last = t['texts'][-1] if t['texts'] else ''
         ok += 'Left open' in last
         earlier += 'Left open' not in last and any('Left open' in x for x in t['texts'])
+        if not any('Left open' in x for x in t['texts']):
+            misses.append(f"{Path(t['f']).stem[:8]} {t['ts'][:16]} {len(t['tools'])} tools, ends {ck_head(last[-60:]) or '(no text)'!r}")
     print(f'leftopen: {n} turns with 5+ tool calls; last text has "Left open" {ok}; only an earlier text {earlier}; '
           f'none {n - ok - earlier} (read these: mid-run turns with agents still running are not misses)')
+    for m in misses[:10]:  # 4 Dec 2026: two runs left the misses unread because nothing named them
+        print(f'leftopen:   none: {m}')
 
 
 def ck_nudges(since):
@@ -816,7 +881,7 @@ def ck_nudges(since):
         for k, (pat, follow) in checks.items():
             if pat in t['hook']:
                 fired[k] += 1
-                followed[k] += bool(re.search(follow, ' '.join(t['texts']), re.I))
+                followed[k] += bool(re.search(follow, ' '.join(t['texts'] + t['sysmsg']), re.I))  # the cost hook's line answers 'broad'
     print(f'nudges: {ctx} prompts carried the context line; fired {dict(fired)}; reply matched {dict(followed)}')
 
 
@@ -835,16 +900,81 @@ def ck_fanouts(since):
     rows = []
     for t in ck_turns(since):
         a = t['tools'].count('Agent')
-        if a >= 3 and not t['p'].startswith('This session is being continued'):
+        if a >= 3:
             cost = bool(COST_LINE.search(' '.join(t['texts'] + t['sysmsg'])))
-            rows.append((t['ts'][:16], a, cost))
+            ctx = re.search(r'Context: (\d+)k', t['hook'])
+            rows.append((t['ts'][:16], a, cost, Path(t['f']).stem[:8], ctx.group(1) + 'k' if ctx else '?', t))
     print(f'fanouts: {len(rows)} new turns spawned 3+ agents; with a cost line {sum(r[2] for r in rows)}; '
           f'5+ agents without one {sum(1 for r in rows if r[1] >= 5 and not r[2])}')
+    big = [r for r in rows if r[1] > 10]  # output style: past about ten agents, a Workflow where allowed, else a fresh session
+    print(f'fanouts: over 10 Agent calls in one turn: {len(big)} ' + ' '.join(f'[{r[3]} {r[0]} {r[1]} agents at {r[4]}]' for r in sorted(big, key=lambda r: r[0], reverse=True)[:8]))
+    spread = [r for r in rows if len({w for _, w in r[5]['agents']}) > 1]
+    print(f'fanouts: agents started across wake-ups: {len(spread)}; with a cost line {sum(r[2] for r in spread)}')
+    for r in [r for r in rows if not r[2]][:8]:
+        print(f"fanouts:   no line: {r[3]} {r[0]} {r[1]} agents, {ck_head(r[5]['p'])[:50]!r}")
+    try:
+        spec = importlib.util.spec_from_file_location('costline', ROOT / 'hooks' / 'agent-cost-line.py')
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+    except (OSError, SyntaxError):
+        return
+    runs, real = ck_subruns(since), []
+    for r in rows:
+        mine = [x[3] for x in runs if not x[2] and x[1] == ck_sid(r[5]['f']) and r[5]['ts'] <= x[0] < r[5]['end']]
+        if len(mine) == r[1]:  # only turns where every Agent call has its transcript
+            real.append((sum(hook.MEDIANS.get(a, hook.OTHER) for a, _ in r[5]['agents']), sum(mine) / 1e6))
+    q = sorted(b / a for a, b in real)
+    if q:
+        print(f'fanouts: hook estimate against real tokens, {len(q)} turns: real/estimate median {q[len(q) // 2]:.2f}; within 2x '
+              f'{sum(.5 <= x <= 2 for x in q)}; under half {sum(x < .5 for x in q)}; over double {sum(x > 2 for x in q)}; '
+              f'sum {sum(a for a, _ in real):.0f}M estimated, {sum(b for _, b in real):.0f}M real')
+
+
+def ck_subruns(since):
+    """Subagent runs that began after SINCE: (first timestamp, main session id, is a Workflow agent, raw tokens)."""
+    out = []
+    for f, th in ck_files_since(since):
+        if th != 'sub':
+            continue
+        first, raw, seen = '', 0, set()
+        for o in ck_fast(f):
+            first = first or o.get('timestamp') or ''
+            m = o.get('message')
+            u = m.get('usage') if o.get('type') == 'assistant' and isinstance(m, dict) else None
+            if isinstance(u, dict) and (m.get('id') or o.get('uuid')) not in seen:
+                seen.add(m.get('id') or o.get('uuid'))
+                raw += sum(u.get(k) or 0 for k in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
+        if seen and first >= since:
+            out.append((first, ck_sid(f), '/workflows/' in f, raw))
+    return out
+
+
+CK_STATUS = re.compile(r"what(?:'?s| is)?(?: still)? left\b(?!\s+open)|what(?:'?s| is) (?:still )?(?:running|remaining|pending)|\b(?:is|are|so|all) .{0,40}\b(?:done|finished|complete)\s*\?|"
+                       r"^\s*(?:done|finished|status)\s*\?|did you finish|anything left|what remains|"
+                       r"\b(?:is|are|so) (?:everything|it all|all) .{0,40}\?|what you did and what", re.I)
+
+
+def ck_status(since):
+    """Short prompts that ask whether work is done, and whether the closing blocks carry Done: and Running: (rule of 4 Dec 2026)."""
+    n = both = neither = wrong = 0
+    asks = []
+    for t in ck_turns(since):
+        last = t['texts'][-1] if t['texts'] else ''
+        d, r = (bool(re.search(r'\b' + w + r'\b\**:', last)) for w in ('Done', 'Running'))
+        if 'Left open' in last:
+            n, both, neither = n + 1, both + (d and r), neither + (not d and not r)
+        wrong += t['wrong']
+        if len(t['p']) < 400 and CK_STATUS.search(t['p']):
+            asks.append((t['ts'][:16], Path(t['f']).stem[:8], ck_head(t['p'])))
+    print(f'status: {len(asks)} prompts ask what is done or left; {n} replies end with "Left open": {both} with Done: and Running:, '
+          f'{neither} with neither; {wrong} "Running: none" followed by a wake-up from an earlier task')
+    for a in sorted(asks)[-12:]:
+        print('status:  ', *a)
 
 
 def ck_askme(since):
     pat = re.compile(r'ask me|ask the questions|questions to me|ask more questions|reask|re-ask|didnt decline', re.I)
-    found = sorted(project_root().glob('harness-audit-*/prompts.tsv'))
+    found = [p / 'prompts.tsv' for p in audit_folders() if (p / 'prompts.tsv').exists()]
     rows, seen = [], set()
     for l in open(found[-1], errors='replace') if found else []:
         r = l.split('\t')
@@ -910,7 +1040,7 @@ def ck_preamble(since):
 
 
 def ck_blocked(since):
-    by = collections.defaultdict(collections.Counter)
+    by, wf = collections.defaultdict(collections.Counter), collections.Counter()
     for f in ck_subs() + ck_mains():
         th = 'sub' if '/subagents/' in f else 'main'
         for o in ck_records(f):
@@ -921,33 +1051,33 @@ def ck_blocked(since):
                 if isinstance(b, dict) and b.get('type') == 'tool_result' and b.get('is_error'):
                     t = b.get('content')
                     t = (t if isinstance(t, str) else json.dumps(t)).lower()
-                    for k, p in (('sleep', 'sleep'), ('git add -A', 'git add -a'), ('shared edit', 'another session may own'),
+                    for k, p in (('sleep', r'blocked: [^"\n]{0,40}sleep'), ('git add -A', 'git add -a'), ('shared edit', 'another session may own'),
                                  ('destructive', 'destructive or unwanted'), ('edit before read', 'has not been read yet')):
-                        if p in t:
+                        if re.search(p, t):  # 22 Dec 2026: any error text with the word "sleep" counted, 97 against 69 real
                             by[o['timestamp'][:10]][f'{th}:{k}'] += 1
+                            wf[k] += '/workflows/' in f
                             break
     for d in sorted(by):
         print('blocked:', d, dict(by[d]))
+    runs, n = ck_subruns(since), sum(c['sub:sleep'] for c in by.values())
+    w = sum(r[2] for r in runs)
+    rate = lambda a, b: f'{a} in {b} runs' + (f' = {100 * a / b:.1f} per 100' if b else '')
+    print(f'blocked: sleep in subagents {rate(n, len(runs))}; Workflow agents {rate(wf["sleep"], w)}; the rest {rate(n - wf["sleep"], len(runs) - w)}')
 
 
 def ck_context(since):
     b = collections.defaultdict(collections.Counter)
-    for f in ck_mains():
-        for o in ck_records(f):
-            if o.get('type') != 'assistant' or o.get('isSidechain') or o.get('timestamp', '') < since:
-                continue
-            m = o['message']
-            u = m.get('usage') or {}
-            c = u.get('input_tokens', 0) + u.get('cache_read_input_tokens', 0) + u.get('cache_creation_input_tokens', 0)
-            b[(m.get('model'), o['timestamp'][:10])]['>400k' if c > 4e5 else '300-400k' if c > 3e5 else '<300k'] += 1
+    for ts, model, u, sub, _ in ck_requests(since):  # one row per request: a transcript repeats its usage on every content block
+        c = sum(u.get(k) or 0 for k in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
+        if not sub:
+            b[(model, ts[:10])]['>400k' if c > 4e5 else '300-400k' if c > 3e5 else '<300k'] += 1
     for k in sorted(b, key=str):
         print('context:', k, dict(b[k]))
 
 
 def ck_sid(f):
     """Main session id for a main or subagent transcript."""
-    parts = f.split('/')
-    return parts[-3] if '/subagents/' in f else os.path.basename(f)[:-6]
+    return f.split('/subagents/')[0].rsplit('/', 1)[1] if '/subagents/' in f else os.path.basename(f)[:-6]
 
 
 def ck_norm(cmd):
@@ -1179,9 +1309,9 @@ def ck_fast(path, requests=False):
 
 
 def ck_files_since(since):
-    cut = parse_ts(since[:16] + ('' if len(since) > 10 else 'T00:00') + '+00:00')
+    cut = ck_cut(since)
     for f in ck_mains() + ck_subs():
-        if cut is None or dt.datetime.fromtimestamp(os.path.getmtime(f), dt.timezone.utc) >= cut:
+        if cut is None or os.path.getmtime(f) >= cut:
             yield f, 'sub' if '/subagents/' in f else 'main'
 
 
@@ -1342,23 +1472,768 @@ def ck_cachespike(since):
         print(f"  {v:>11,}  {th} {cause} {s}")
 
 
+# ---- drift, changelog, selftests, workflows, denials, compactions (added 4 Dec 2026) ----
+HIDE_KEY = re.compile(r"token|key|secret|password|auth|cookie", re.I)
 
-CHECKS = dict(leftopen=ck_leftopen, nudges=ck_nudges, fanouts=ck_fanouts, askme=ck_askme, subagents=ck_subagents, tasks=ck_tasks, preamble=ck_preamble, blocked=ck_blocked,
-              context=ck_context, repeats=ck_repeats, recipes=ck_recipes, prefix=ck_prefix, reread=ck_reread, cachespike=ck_cachespike)
+
+def ck_hide(v, key="", under_env=False):
+    """Copy of a settings value with secrets replaced by "<hidden>": everything under `env`, and any key that looks like one."""
+    if isinstance(v, dict):
+        return {k: ck_hide(x, k, under_env or k == "env") for k, x in v.items()}
+    return "<hidden>" if under_env or HIDE_KEY.search(key) else v
+
+
+def ck_settings_values():
+    cwd = project_root()
+    out = {}
+    for label, path in (("user", ROOT / "settings.json"), ("project", cwd / ".claude" / "settings.json"), ("local", cwd / ".claude" / "settings.local.json")):
+        try:
+            out[label] = ck_hide(json.loads(path.read_text()))
+        except Exception:
+            pass
+    return out
+
+
+def ck_drift_who(keys, base):
+    """Tool calls since BASE (epoch) that wrote settings.json and name a changed key's last two parts; none = /config, an offer or a hand edit."""
+    if not keys:
+        return
+    words = {k: [w for w in k.split(".")[-2:] if not w.isdigit()] for k in keys}
+    hits = collections.defaultdict(list)
+    for f in ck_mains() + ck_subs():
+        if os.path.getmtime(f) < base:
+            continue
+        for o in ck_records(f):
+            if o.get("type") != "assistant" or (parse_ts(o.get("timestamp", "")) or dt.datetime.min.replace(tzinfo=dt.timezone.utc)).timestamp() < base:
+                continue
+            for b in (o.get("message") or {}).get("content") or []:
+                text = ck_settings_write(b)
+                if not text:
+                    continue
+                for k, ws in words.items():
+                    if all(w in text for w in ws):
+                        hits[k].append(f"{Path(f).stem[:8]} {o['timestamp'][:16]} {b.get('name')}")
+    for k in keys:
+        print(f"drift: who {k}: {'; '.join(hits[k][:3]) if hits[k] else 'no tool call names it: /config, an offer, a hand edit or another machine'}")
+
+
+def ck_settings_write(b):
+    """A tool call's input as text when it may write a settings file, else "". A Write or Edit counts only when its
+    file_path is a settings file: a report that quotes a key is not a settings write (run 3 named its own report.md)."""
+    if not (isinstance(b, dict) and b.get("type") == "tool_use"):
+        return ""
+    inp = b.get("input") or {}
+    fp = inp.get("file_path") if isinstance(inp, dict) else None
+    if fp is not None and not re.search(r"settings(\.local)?\.json$", str(fp)):
+        return ""
+    text = json.dumps(inp)
+    return text if re.search(r"settings(\.local)?\.json", text) else ""
+
+
+def ck_odd_windows(settings):
+    """Models (or "global") whose autoCompactWindow is set but not a number."""
+    odd = [] if isinstance(settings.get("autoCompactWindow", 0), (int, float)) else ["global"]
+    for model, v in (settings.get("modelSettings") or {}).items():
+        if isinstance(v, dict) and "autoCompactWindow" in v and not isinstance(v["autoCompactWindow"], (int, float)):
+            odd.append(model)
+    return odd
+
+
+def ck_claude_json_keys():
+    try:
+        return sorted(json.loads((HOME / ".claude.json").read_text()))
+    except Exception:
+        return []
+
+
+def ck_flat(v, prefix=""):
+    """{dot.path: leaf} with lists kept as one leaf."""
+    if isinstance(v, dict) and v:
+        out = {}
+        for k, x in v.items():
+            out.update(ck_flat(x, f"{prefix}.{k}" if prefix else k))
+        return out
+    return {prefix: v}
+
+
+def ck_brief(v):
+    """Printable form of a value: short scalars as is, long strings and lists/dicts as a size summary only."""
+    if isinstance(v, (dict, list)):
+        return f"{type(v).__name__} {len(v)} {'keys' if isinstance(v, dict) else 'items'}"
+    if isinstance(v, str) and len(v) > 60:
+        return f"string {len(v)} chars"
+    return json.dumps(v)
+
+
+def ck_change(a, b):
+    if isinstance(a, list) and isinstance(b, list):
+        ka = collections.Counter(json.dumps(x, sort_keys=True) for x in a)
+        kb = collections.Counter(json.dumps(x, sort_keys=True) for x in b)
+        return f"list {len(a)} -> {len(b)} items (+{sum((kb - ka).values())}, -{sum((ka - kb).values())})"
+    if isinstance(a, str) and isinstance(b, str) and max(len(a), len(b)) > 60:
+        return f"string {len(a)} -> {len(b)} chars"
+    return f"{ck_brief(a)} -> {ck_brief(b)}"
+
+
+def ck_diff(old, new):
+    """(changed, added, removed) over two flattened dicts."""
+    return ([(k, old[k], new[k]) for k in new if k in old and old[k] != new[k]],
+            [(k, new[k]) for k in new if k not in old], [(k, old[k]) for k in old if k not in new])
+
+
+def ck_audit_dirs():
+    """Earlier audit folders, newest first (today's is the one being written)."""
+    cur = audit_current()
+    return [p for p in reversed(audit_folders()) if p != cur and audit_key(p) < audit_key(cur)]
+
+
+def ck_audit_out():
+    out = audit_current()
+    if ROOT in out.parents:  # run from inside ~/.claude (the skill's own folder): leave no audit folder there
+        out = ROOT / "cache" / out.name
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def ck_data(folder):
+    try:
+        return json.loads((folder / "data.json").read_text())
+    except Exception:
+        return {}
+
+
+def ck_drift(since):
+    now = ck_settings_values()
+    keys_now = ck_claude_json_keys()
+    prev, src, keys_then, base = None, None, None, 0
+    for folder in ck_audit_dirs():
+        setup = ck_data(folder).get("setup") or {}
+        if setup.get("settings_values"):
+            prev, src, keys_then = setup["settings_values"], f"audit {folder.name}", setup.get("claude_json_keys")
+            base = (folder / "data.json").stat().st_mtime
+            break
+    if prev is None:
+        baks = sorted(ROOT.glob("settings.json.bak-*"), key=lambda p: p.stat().st_mtime)
+        if not baks:
+            print("drift: no earlier audit with settings_values and no settings.json.bak-* file")
+            return
+        try:
+            prev, src, base = {"user": ck_hide(json.loads(baks[-1].read_text()))}, f"backup {baks[-1].name}", baks[-1].stat().st_mtime
+        except Exception as error:
+            print(f"drift: {baks[-1].name} unreadable: {error}")
+            return
+    print(f"drift: compared with {src}")
+    moved = []
+    for label in sorted(set(now) | set(prev)):
+        if label not in prev or label not in now:
+            print(f"drift: {label}: only in {'current' if label in now else 'earlier'} values")
+            continue
+        changed, added, removed = ck_diff(ck_flat(prev[label]), ck_flat(now[label]))
+        tag = "" if label == "user" else f"[{label}] "
+        moved += [k for k, *_ in changed + added + removed]
+        for k, a, b in changed:
+            print(f"drift: changed {tag}{k}: {ck_change(a, b)}")
+        for k, b in added:
+            print(f"drift: added   {tag}{k} = {ck_brief(b)}")
+        for k, a in removed:
+            print(f"drift: removed {tag}{k} (was {ck_brief(a)})")
+    ck_drift_who(moved, base)
+    for label, s in now.items():  # standing, not only new: an "auto" window present at both audits shows no drift
+        if isinstance(s, dict):
+            odd = ck_odd_windows(s)
+            if odd:
+                print(f"drift: standing [{label}] autoCompactWindow not a number (\"auto\" is about 400K on 1M models): {odd}")
+    if keys_then is None:
+        pat = re.compile(r"compact|window|lowerauto", re.I)
+        print(f"drift: ~/.claude.json: no earlier key list (a scan stores one); {len(keys_now)} keys now; compact/window ones: {[k for k in keys_now if pat.search(k)]}")
+    else:
+        print(f"drift: ~/.claude.json keys added: {sorted(set(keys_now) - set(keys_then))}; removed: {sorted(set(keys_then) - set(keys_now))}")
+
+
+def ck_vtuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v))
+
+
+CHANGELOG_WORDS = re.compile(r"setting|hook|compact|status ?line|skill|output style|permission|auto mode|classifier|subagent|agent|cache|memory|CLAUDE\.md|plugin|MCP|workflow"
+                             r"|/usage|/doctor|/context|effort|model|default", re.I)
+
+
+def ck_changelog_entries(text):
+    """{version: [bullets]} from a changelog with `## X.Y.Z` sections."""
+    out, cur = {}, None
+    for line in text.splitlines():
+        m = re.match(r"##\s+(\d+(?:\.\d+)+)", line)
+        if m:
+            cur = out.setdefault(m.group(1), [])
+        elif cur is not None and line.startswith("- "):
+            cur.append(line[2:].strip())
+    return out
+
+
+def ck_order(kept):
+    """(kept with added/changed/removed/deprecated first, count of those, count line); version order kept inside each group."""
+    first = re.compile(r"(added|changed|removed|deprecated)\b", re.I)
+    ac = [x for x in kept if first.match(x[1])]
+    rest = [x for x in kept if not first.match(x[1])]
+    fx = sum(1 for x in rest if re.match(r"(fixed|improved)\b", x[1], re.I))
+    return ac + rest, len(ac), f"added/changed {len(ac)}, fixed/improved {fx}, other {len(rest) - fx}"
+
+
+def ck_changelog(since):
+    try:
+        entries = ck_changelog_entries((ROOT / "cache" / "changelog.md").read_text(errors="replace"))
+    except OSError:
+        print("changelog: ~/.claude/cache/changelog.md not found")
+        return
+    base = None
+    for folder in ck_audit_dirs():
+        vs = (ck_data(folder).get("coverage") or {}).get("versions") or []
+        if vs:
+            base = max(vs, key=ck_vtuple)
+            break
+    if base is None:
+        vs = (ck_data(audit_current()).get("coverage") or {}).get("versions") or []
+        base = min(vs, key=ck_vtuple) if vs else None
+    if base is None:
+        print("changelog: no audit coverage.versions to compare with")
+        return
+    newer = sorted((v for v in entries if ck_vtuple(v) > ck_vtuple(base)), key=ck_vtuple)
+    kept = [(v, b) for v in newer for b in entries[v] if CHANGELOG_WORDS.search(b)]
+    kept, n_ac, counts = ck_order(kept)
+    fmt = lambda v, b: f"{v}\t{b}\n"
+    (ck_audit_out() / "changelog-since.txt").write_text("## added/changed\n" + "".join(fmt(v, b) for v, b in kept[:n_ac])
+                                                       + "## fixed/improved/other\n" + "".join(fmt(v, b) for v, b in kept[n_ac:]))
+    print(f"changelog: versions after {base} up to {newer[-1] if newer else base}: {len(newer)}; kept {len(kept)} of {sum(len(entries[v]) for v in newer)} bullets (changelog-since.txt)")
+    print("changelog: " + counts)
+    print("changelog: per version", dict(collections.Counter(v for v, _ in kept)))
+    for v, b in kept[:40]:
+        print(f"  {v} {b[:200]}")
+
+
+def ck_run(cmd, timeout=90):
+    """('ok'|'FAIL'|'timeout', last output line)."""
+    import subprocess
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return "timeout", ""
+    except OSError as error:
+        return "FAIL", str(error)
+    lines = (r.stdout + "\n" + r.stderr).strip().splitlines()
+    return ("ok" if r.returncode == 0 else "FAIL"), (lines[-1][:200] if lines else "")
+
+
+# The toolkit's tools that have an offline self-test; the ones you did not install are skipped. Add your own hooks and scripts here:
+# `selftests: not in list` names each file under ~/.claude/hooks and ~/.claude/bin that has a self-test and is missing.
+SELFTESTS = [("collect.py", ["python3", os.path.abspath(__file__), "selftest"]),
+             ("agent-cost-line", ["python3", str(ROOT / "hooks" / "agent-cost-line.py"), "--self-test"]),
+             ("commit", ["python3", str(ROOT / "bin" / "commit"), "--self-test"]),
+             ("notes", ["python3", str(ROOT / "bin" / "notes"), "self-test"]),
+             ("notion", ["python3", str(ROOT / "bin" / "notion"), "--self-test"]),
+             ("notion-push", ["python3", str(ROOT / "bin" / "notion-push"), "--self-test"]),
+             ("reap-dev-servers", ["python3", str(ROOT / "bin" / "reap-dev-servers"), "self-test"]),
+             ("token-report", ["python3", str(ROOT / "bin" / "token-report"), "self-test"]),
+             ("apify", ["python3", str(ROOT / "bin" / "apify"), "--self-test"]),
+             ("bg", ["sh", str(ROOT / "bin" / "bg"), "--self-test"])]
+SELFTEST_MODE = re.compile(r"--self-test|'self-test'|\"self-test\"|self-test\)|selftest")
+
+
+CK_LEFT_OUT = {"img-shrink.py"}  # its self-test writes and prunes the shared caches in /private/tmp
+
+
+def ck_unlisted(listed, files):
+    """Files that have a self-test mode but are not in the list (or are *.test.sh)."""
+    out = []
+    for p in files:
+        if not p.is_file() or str(p) in listed or p.name in CK_LEFT_OUT:
+            continue
+        try:
+            if p.name.endswith(".test.sh") or SELFTEST_MODE.search(p.read_text(errors="replace")):
+                out.append(p)
+        except OSError:
+            pass
+    return out
+
+
+def ck_selftests(since):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(4) as ex:  # one after another they took over a minute (22 Dec 2026)
+        tests = [t for t in SELFTESTS if Path(t[1][1]).is_file()]
+        results = list(ex.map(lambda t: ck_run(t[1]), tests))
+    for (name, cmd), (status, last) in zip(tests, results):
+        print(f"selftests: {status:<7} {name}" + (f"  {last}" if status != "ok" else ""))
+    listed = {c for _, cmd in SELFTESTS for c in cmd}
+    for p in ck_unlisted(listed, sorted([*(ROOT / "hooks").glob("*"), *(ROOT / "bin").glob("*"), *ROOT.glob("*.test.sh")])):
+        print(f"selftests: not in list: {p}")
+
+
+def ck_wf_names(session_dir):
+    """{wf id: workflow name} from the session's Workflow tool calls and saved scripts."""
+    names = {}
+    for p in (session_dir / "workflows" / "scripts").glob("*-wf_*.js") if (session_dir / "workflows" / "scripts").is_dir() else []:
+        m = re.match(r"(.+)-(wf_[0-9a-f-]+)\.js$", p.name)
+        if m:
+            names[m.group(2)] = m.group(1)
+    main = session_dir.with_suffix(".jsonl")
+    if not main.is_file():
+        return names
+    uses, results = {}, {}
+    for o in ck_fast(str(main)):
+        m = o.get("message")
+        c = m.get("content") if isinstance(m, dict) else None
+        for b in c if isinstance(c, list) else []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use" and b.get("name") == "Workflow":
+                m = re.search(r"\bname:\s*['\"]([^'\"]+)", str((b.get("input") or {}).get("script", "")))
+                if m:
+                    uses[b["id"]] = m.group(1)
+            elif b.get("type") == "tool_result" and b.get("tool_use_id"):
+                results[b["tool_use_id"]] = result_text(b)
+    for tid, name in uses.items():
+        for wf in re.findall(r"wf_[0-9a-f]+-[0-9a-f]+", results.get(tid, "")):
+            names.setdefault(wf, name)
+    return names
+
+
+def ck_wf_run(folder):
+    """(start, agents, requests, raw tokens, {model: requests}) for one wf_* folder."""
+    start, reqs = None, {}
+    files = sorted(folder.glob("agent-*.jsonl"))
+    for f in files:
+        with open(f, errors="replace") as fh:
+            for line in fh:
+                m = re.search(r'"timestamp":\s*"([^"]+)"', line)
+                if m and (start is None or m.group(1) < start):
+                    start = m.group(1)
+                if '"usage"' not in line or not ASSISTANT.search(line):
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                msg = o.get("message") if isinstance(o.get("message"), dict) else {}
+                u = msg.get("usage")
+                if u:
+                    reqs[(f.name, msg.get("id") or o.get("uuid"))] = (msg.get("model"), sum(u.get(k) or 0 for k in (
+                        "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")))
+    return start, len(files), len(reqs), sum(t for _, t in reqs.values()), collections.Counter(m for m, _ in reqs.values())
+
+
+def ck_workflows(since):
+    rows, names = [], {}
+    for d in PROJECTS.glob("*/*/subagents/workflows/wf_*"):
+        if not d.is_dir():
+            continue
+        start, agents, n, raw, models = ck_wf_run(d)
+        if start is None or start < since:
+            continue
+        sess = d.parents[2]
+        if sess not in names:
+            names[sess] = ck_wf_names(sess)
+        rows.append((start[:16], d.name[:15], names[sess].get(d.name, "-"), agents, n, raw / 1e6, dict(models)))
+    rows.sort()
+    out = ck_audit_out() / "workflow-runs.tsv"
+    out.write_text("start\twf\tname\tagents\trequests\traw_tokens_M\tmodels\n" + "".join(
+        f"{s}\t{w}\t{nm}\t{a}\t{n}\t{r:.2f}\t{json.dumps(m)}\n" for s, w, nm, a, n, r, m in rows))
+    if not rows:
+        print("workflows: no runs since", since)
+        return
+    raws = [r[5] for r in rows]
+    print(f"workflows: {len(rows)} runs, {sum(r[3] for r in rows)} agents, {sum(raws) / 1000:.2f}B raw tokens; per run median {statistics.median(raws):.0f}M, max {max(raws):.0f}M ({out.name})")
+    for s, w, nm, a, n, r, m in rows[:8]:
+        print(f"  {s} {w} {nm[:30]:<30} agents {a:>3} requests {n:>5} {r:>7.1f}M {m}")
+
+
+ASSISTANT = re.compile(r'"message":\s*\{\s*"model"')  # real assistant lines carry "type" after the content, so key on model-first message
+DENIED = re.compile(r"was denied|classifier|permission rule", re.I)
+
+
+def ck_denial_kind(text):
+    """'no verdict', 'denied' or None, looking at the first 400 characters only."""
+    head = text[:400]
+    return "no verdict" if "gave no verdict" in head else "denied" if DENIED.search(head) else None
+
+
+def ck_denials(since):
+    rows = []
+    for f in ck_subs() + ck_mains():
+        th, sid, uses = ("sub" if "/subagents/" in f else "main"), ck_sid(f), {}
+        for o in ck_fast(f):
+            m = o.get("message")
+            c = m.get("content") if isinstance(m, dict) else None
+            if not isinstance(c, list) or o.get("type") not in ("user", "assistant"):
+                continue
+            for b in c:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "tool_use":
+                    uses[b.get("id")] = (b.get("name", "?"), b.get("input") or {})
+                elif b.get("type") == "tool_result" and b.get("is_error") and o.get("timestamp", "") >= since:
+                    text = result_text(b)
+                    kind = ck_denial_kind(text)
+                    if kind:
+                        name, inp = uses.get(b.get("tool_use_id"), ("?", {}))
+                        cmd = str(inp.get("command") or inp.get("file_path") or json.dumps(inp))
+                        m = re.search(r"Reason: (\[[^\]]*\])", text)
+                        rows.append((o["timestamp"][:19], th, sid, name, cmd.replace("\t", " ").replace("\n", " ")[:200],
+                                     kind + ": " + (m.group(1) if m else text[:120].replace("\n", " "))[:120]))
+    rows.sort()
+    (ck_audit_out() / "classifier-denials.tsv").write_text("time\tthread\tsession\ttool\tcommand\treason\n" + "".join("\t".join(r) + "\n" for r in rows))
+    print(f"denials: {len(rows)} since {since}: by kind {dict(collections.Counter(r[5].split(':')[0] for r in rows))}, by thread {dict(collections.Counter(r[1] for r in rows))} (classifier-denials.tsv)")
+    runs, n = len(ck_subruns(since)), sum(r[1] == "sub" and not r[5].startswith("no verdict") for r in rows)
+    print(f"denials: subagents {n} denied in {runs} runs" + (f" = {100 * n / runs:.1f} per 100" if runs else "") + ' ("no verdict" outages left out)')
+    for r in rows[:5]:
+        print("  ", r[0], r[1], r[3], r[4][:70], "|", r[5][:60])
+
+
+def ck_compactions(since):
+    by = collections.defaultdict(list)
+    for f, _ in ck_files_since(since):
+        model = None
+        with open(f, errors="replace") as fh:
+            for line in fh:
+                if ASSISTANT.search(line):
+                    m = re.search(r'"model":\s*"([^"]+)"', line)
+                    model = m.group(1) if m and m.group(1) != "<synthetic>" else model
+                elif "compactMetadata" in line:
+                    try:
+                        o = json.loads(line)
+                    except ValueError:
+                        continue
+                    cm = o.get("compactMetadata") or {}
+                    if cm.get("trigger") == "auto" and o.get("timestamp", "") >= since:
+                        by[(o["timestamp"][:10], str(model))].append(cm.get("preTokens") or 0)
+    for (day, model), v in sorted(by.items()):
+        print(f"compactions: {day} {model}: {len(v)} auto, preTokens min {min(v):,} max {max(v):,}")
+    if not by:
+        print("compactions: none since", since)
+
+
+# $ per million tokens (input, output) and the cache-read share of input: platform.claude.com pricing page, read 25 Dec 2026.
+# The first match wins. Cache writes: 1.25x input for the 5-minute kind (subagents), 2x for the 1-hour kind (main thread).
+# Haiku above 100k tokens of prompt costs 5x this (not modelled). An index for comparing weeks with the plan limit, not a bill.
+CK_PRICE = {"opus-4": (5, 25, .1), "opus": (4, 20, .05), "sonnet": (2, 10, .05), "fable": (8, 40, .025), "haiku": (.1, .5, .1)}
+# (start, end, share of usage that counts toward the limits, source). Add a row when Anthropic announces one.
+CK_PROMO = [("2026-12-21T19:00", "2027-01-04T00:00", .5, "support.claude.com article 19096155, Holiday 2026")]
+
+
+def ck_cost(model, usage):
+    """(family, {input, write, read, output}) price index of one request, or None for a model outside CK_PRICE."""
+    fam = next((f for f in CK_PRICE if f in str(model)), None)
+    if not fam or not isinstance(usage, dict):
+        return None
+    pi, po, share = CK_PRICE[fam]
+    g = lambda k: (usage.get(k) or 0) / 1e6
+    hour = ((usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0) / 1e6
+    return fam, {"input": g("input_tokens") * pi, "write": (hour * 2 + (g("cache_creation_input_tokens") - hour) * 1.25) * pi,
+                 "read": g("cache_read_input_tokens") * pi * share, "output": g("output_tokens") * po}
+
+
+def ck_index(model, usage):
+    """(family, price index) of one request, or None for a model outside CK_PRICE."""
+    got = ck_cost(model, usage)
+    return got and (got[0], sum(got[1].values()))
+
+
+def ck_promo(ts):
+    return next((f for a, b, f, _ in CK_PROMO if a <= ts < b), 1)
+
+
+def ck_limit_steps(readings, costs):
+    """[(from, to, week % from, week % to, index, index per 1%, promo share)] for each stretch between two resets, split where a
+    promotion starts or ends. readings: sorted (ts, week %); costs: sorted (ts, index). Each session shows its own last reading, so
+    a rise of over 20 points within 3 hours is a stale one and is dropped; a fall of 5 or more is a reset, a smaller one is noise."""
+    runs = []
+    for ts, pct in readings:
+        last = runs[-1][-1] if runs else None
+        if last and pct - last[1] > 20 and (parse_ts(ts + ":00+00:00") - parse_ts(last[0] + ":00+00:00")).total_seconds() < 10800:
+            continue
+        if not last or last[1] - pct >= 5 or ck_promo(ts) != ck_promo(last[0]):
+            runs.append([(ts, pct)])
+        elif pct >= last[1]:
+            runs[-1].append((ts, pct))
+    out = []
+    for r in runs:
+        (a, p), (b, q) = r[0], r[-1]
+        if q - p >= 5:  # below 5 points the rounding of the percent hides the ratio
+            n = sum(c for t, c in costs if a <= t < b)
+            out.append((a, b, p, q, n, n / (q - p), ck_promo(a)))
+    return out
+
+
+def ck_readings(since):
+    """Weekly limit percent the prompt hook put in each transcript: sorted (ts, week %). The status line's own history keeps hours only."""
+    out = set()
+    for f, _ in ck_files_since(since):
+        with open(f, errors="replace") as fh:
+            for line in fh:
+                if "Limits: 5-hour" not in line or '"attachment"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                m = re.search(r"Limits: 5-hour \d+%, week (\d+)%", str((o.get("attachment") or {}).get("content")))
+                if m and o.get("type") == "attachment" and o.get("timestamp", "") >= since:
+                    out.add((o["timestamp"][:16], int(m[1])))
+    return sorted(out)
+
+
+def ck_requests(since):
+    """One row per request, copies in branched sessions counted once: (time, model, usage, is subagent, path)."""
+    seen = set()
+    for path in sorted(Path(f) for f, _ in ck_files_since(since)):
+        with path.open(errors="replace") as fh:
+            for line in fh:
+                if '"usage"' not in line or '"assistant"' not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                m = r.get("message") if isinstance(r.get("message"), dict) else {}
+                if r.get("type") != "assistant" or str(r.get("timestamp")) < since or m.get("id") in seen:
+                    continue
+                seen.add(m.get("id"))
+                yield r["timestamp"], str(m.get("model")), m.get("usage"), "subagents" in path.parts, path
+
+
+def ck_week(ts, reset):
+    """Start (ISO minute) of the weekly limit window holding ts; reset is any known reset time (aware datetime)."""
+    t = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    return (reset - dt.timedelta(days=7) * (-((t - reset) // dt.timedelta(days=7)))).strftime("%Y-%m-%dT%H:%M")
+
+
+def ck_budget(since):
+    """The plan and its weekly limit against what each week, project and agent run used: a plan change shows here first."""
+    for f in (HOME / ".claude.json.backup", HOME / ".claude.json"):
+        try:
+            o = json.loads(f.read_text()).get("oauthAccount") or {}
+            print(f"budget: plan {o.get('organizationType')} / {o.get('organizationRateLimitTier')} in {f.name} of {dt.datetime.fromtimestamp(f.stat().st_mtime):%d %b %H:%M}")
+        except Exception:
+            pass
+    reset = dt.datetime(2026, 12, 26, 20, tzinfo=dt.timezone.utc)
+    try:
+        last = (HOME / ".claude/statusline-usage/limits-history").read_text().split("\n")[-2].split()
+        reset = dt.datetime.fromtimestamp(int(last[4]), dt.timezone.utc)
+        print(f"budget: newest reading {dt.datetime.fromtimestamp(int(last[0])):%d %b %H:%M}: 5-hour {last[1]}%, week {last[2]}%, week resets {reset:%d %b %H:%M} UTC")
+    except Exception:
+        print("budget: no limits-history from the status line; weeks cut at an assumed Saturday 20:00 UTC")
+    weeks, runs = collections.defaultdict(lambda: [0, collections.Counter(), collections.Counter()]), collections.defaultdict(lambda: ["", 0])
+    costs = []
+    for ts, model, usage, sub, path in ck_requests(since):
+        got = ck_index(model, usage)
+        if not got:
+            continue
+        w = weeks[ck_week(ts, reset)]
+        w[0] += got[1]
+        costs.append((ts, got[1]))
+        w[1][("sub " if sub else "main ") + got[0]] += got[1]
+        w[2][path.relative_to(PROJECTS).parts[0].split("Desktop-")[-1]] += got[1]
+        if sub:
+            runs[path][0], runs[path][1] = got[0], runs[path][1] + got[1]
+    for k, (n, by, pr) in sorted(weeks.items()):
+        print(f"budget: week from {k} index {n:,.0f}", {a: round(b) for a, b in by.most_common(5)}, {a: round(b) for a, b in pr.most_common(4)})
+    steps = ck_limit_steps(ck_readings(since), sorted(costs))
+    for a, b, p, q, n, per, share in steps:
+        print(f"budget: week limit {p}% to {q}%, {a} to {b}: index {n:,.0f}, {per:.1f} per 1%" + (f" (promotion: usage counts x{share})" if share != 1 else ""))
+    if steps:
+        full = [s[5] * s[6] * 100 for s in steps]
+        print(f"budget: a whole normal week is about index {min(full):,.0f} to {max(full):,.0f}; more than x1.5 between them means a plan, price or promotion change: look it up")
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M")
+    for a, b, share, src in CK_PROMO:
+        if a <= now < b:
+            print(f"budget: promotion on until {b} UTC, usage counts x{share} ({src})")
+    for fam in CK_PRICE:
+        v = [n for f, n in runs.values() if f == fam]
+        if v:
+            print(f"budget: {fam} agent run: {len(v)} runs, index median {statistics.median(v):.2f}, mean {statistics.mean(v):.2f}")
+
+
+def ck_costparts(since):
+    """Where the price index goes: thread and token kind, then main-thread requests by context size (25 Dec 2026, by hand)."""
+    part, band = collections.Counter(), collections.defaultdict(lambda: [0, 0])
+    for ts, model, usage, sub, path in ck_requests(since):
+        got = ck_cost(model, usage)
+        if not got:
+            continue
+        for k, v in got[1].items():
+            part[("sub " if sub else "main ") + k] += v
+        if not sub:
+            b = band[min(sum(usage.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")) // 100_000, 5)]
+            b[0], b[1] = b[0] + 1, b[1] + sum(got[1].values())
+    total = sum(part.values()) or 1
+    print(f"costparts: index {total:,.0f}:", ", ".join(f"{k} {v:,.0f} ({100 * v / total:.0f}%)" for k, v in part.most_common()))
+    for b, (n, v) in sorted(band.items()):
+        print(f"costparts: main context {b}00k+: {n:,} requests, index {v:,.0f}, {v / n:.3f} each")
+
+
+CK_AFTER, CK_SUMMARY = 93_000, 8_000  # median context after a compaction (72 of them, Dec 2026), and an assumed summary length
+
+
+def ck_idle(since):
+    """First request after an idle hour (cache gone) by the size it re-wrote; compactions made while idle; what compacting each
+    of those before the hour ended would have saved. ponytail: sessions that never came back are not charged for the compaction."""
+    n, tok, save, idle_c = collections.Counter(), collections.Counter(), collections.Counter(), []
+    for f in ck_mains():
+        prev, ids, comp, lim = None, set(), False, False
+        for o in ck_fast(f):
+            if o.get("type") == "system" and o.get("subtype") == "compact_boundary":
+                comp, ts = True, parse_ts(o.get("timestamp"))
+                if prev and ts and (ts - prev[1]).total_seconds() >= 2700 and o["timestamp"] >= since:
+                    idle_c.append((o.get("compactMetadata") or {}).get("preTokens") or 0)
+                continue
+            m = o.get("message") if o.get("type") == "assistant" else None
+            if m and any(isinstance(b, dict) and LIMIT_MSG.search(b.get("text") or "") for b in m.get("content") or []):
+                lim = True
+            u = (m or {}).get("usage")
+            if not u or m.get("id") in ids or m.get("model") == "<synthetic>":
+                continue
+            ids.add(m.get("id"))
+            r, w, ts = u.get("cache_read_input_tokens") or 0, u.get("cache_creation_input_tokens") or 0, parse_ts(o.get("timestamp"))
+            if prev and not comp and w > 20000 and r < prev[0] / 2 and (ts - prev[1]).total_seconds() > 3600 and o["timestamp"] >= since:
+                k = ("after a usage limit" if lim else "idle") + (" under 100k" if w < 1e5 else " 100-200k" if w < 2e5 else " 200k+")
+                fam = next((x for x in CK_PRICE if x in str(m.get("model"))), "opus")
+                pi, po, share = CK_PRICE[fam]
+                n[k] += 1
+                tok[k] += w
+                save[k] += (w * pi * 2 - prev[0] * pi * share - CK_SUMMARY * po - min(CK_AFTER, w) * pi * 2) / 1e6
+            prev, comp, lim = (r + w + (u.get("input_tokens") or 0), ts), False, False
+    for k, v in sorted(n.items()):
+        print(f"idle: {k}: {v} returns re-wrote {tok[k] / 1e6:.2f}M tokens; compacting first would have saved index {save[k]:.0f}")
+    print(f"idle: {len(idle_c)} compactions made while idle" + (f", {min(idle_c):,} to {max(idle_c):,} tokens before" if idle_c else ""))
+
+
+def ck_slow(since):
+    """Main-thread Bash calls over 60 s by first recognisable command, slow-command notes, messages between sessions."""
+    head = re.compile(r"\bsleep\b|\bbin/[\w-]+|\bmake [^\n;|&]{0,40}|\bnpm run [\w:]+|\bnpx [\w-]+|\bphp artisan \w+|\bdocker \w+|\bgit \w+|\buntil\b|\badb\b|\bpython3\b|\bnode\b")
+    calls, by, notes, sent, got = 0, collections.defaultdict(lambda: [0, 0.0]), 0, 0, 0
+    for f in ck_mains():
+        open_ = {}
+        for o in ck_fast(f):
+            t = o.get("timestamp", "")
+            if t < since:
+                continue
+            c = (o.get("message") or {}).get("content")
+            notes += o.get("type") == "attachment" and "commands was slow" in str((o.get("attachment") or {}).get("content", ""))
+            got += o.get("type") == "user" and bool(re.match(r"\s*(?:Another Claude session sent|<agent-message)", c if isinstance(c, str) else ""))
+            for b in c if isinstance(c, list) else []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "tool_use":
+                    sent += b.get("name") == "SendMessage"
+                    if b.get("name") == "Bash":
+                        open_[b["id"]] = (parse_ts(t), (b.get("input") or {}).get("command", ""))
+                elif b.get("type") == "tool_result" and b.get("tool_use_id") in open_:
+                    a, cmd = open_.pop(b["tool_use_id"])
+                    calls, d = calls + 1, (parse_ts(t) - a).total_seconds()
+                    if d > 60:
+                        m = head.search(cmd)
+                        k = by[ck_head(m[0] if m else cmd[:30])]
+                        k[0], k[1] = k[0] + 1, k[1] + d
+    print(f"slow: {sum(v[0] for v in by.values())} of {calls} Bash calls over 60 s, {sum(v[1] for v in by.values()) / 3600:.1f} h (a sleeping or hung Mac inflates this); "
+          f"{notes} slow-command notes; {sent} messages sent to agents and sessions, {got} received")
+    for k, (n, d) in sorted(by.items(), key=lambda x: -x[1][1])[:12]:
+        print(f"slow:   {d / 60:6.0f} min in {n:>3} calls  {k}")
+
+
+def ck_version(name):
+    """('opus', (5, 6)) from claude-opus-5-6 or 'Opus 5.6'; None when no family and version are named."""
+    m = re.search(r"(opus|sonnet|fable|haiku)[- ](\d+)[-.](\d+)", str(name), re.I)
+    return (m[1].lower(), (int(m[2]), int(m[3]))) if m else None
+
+
+def ck_no_window(settings, models):
+    """Models in use with no autoCompactWindow of their own: they fall back to the global one."""
+    ms = settings.get("modelSettings") or {}
+    return sorted(m for m in models if ck_version(m) and "autoCompactWindow" not in (ms.get(m) or {}))
+
+
+def ck_models(since):
+    """Models used, the ones without their own compaction window, and setup files that still name an older version."""
+    used, top = collections.Counter(), {}
+    for ts, model, usage, sub, path in ck_requests(since):
+        used[model] += 1
+        v = ck_version(model)
+        if v:
+            top[v[0]] = max(top.get(v[0], (0, 0)), v[1])
+    print("models: requests", dict(used.most_common()))
+    try:
+        s = json.loads((ROOT / "settings.json").read_text())
+    except Exception:
+        s = {}
+    for m in ck_no_window(s, used):
+        print(f"models: {m} has no autoCompactWindow of its own, so it compacts at the global {s.get('autoCompactWindow')}")
+    for d in ("bin", "hooks", "agents", "output-styles"):
+        for f in sorted((ROOT / d).rglob("*")):
+            try:
+                text = f.read_text() if f.is_file() and f.stat().st_size < 200_000 else ""
+            except Exception:
+                continue
+            for n, line in enumerate(text.split("\n"), 1):
+                old = [m[0] for m in re.finditer(r"(opus|sonnet|fable|haiku)[- ]\d+[-.]\d+", line, re.I) if (4, 0) <= ck_version(m[0])[1] < top.get(ck_version(m[0])[0], (0, 0))]
+                if old:
+                    print(f"models: older name in {f.relative_to(ROOT)}:{n}: {', '.join(old)}")
+
+
+CHECKS = dict(leftopen=ck_leftopen, status=ck_status, nudges=ck_nudges, fanouts=ck_fanouts, askme=ck_askme, subagents=ck_subagents, tasks=ck_tasks, preamble=ck_preamble, blocked=ck_blocked,
+              context=ck_context, repeats=ck_repeats, recipes=ck_recipes, prefix=ck_prefix, reread=ck_reread, cachespike=ck_cachespike,
+              drift=ck_drift, changelog=ck_changelog, selftests=ck_selftests, workflows=ck_workflows, denials=ck_denials, compactions=ck_compactions,
+              budget=ck_budget, models=ck_models, costparts=ck_costparts, idle=ck_idle, slow=ck_slow)
+
+
+def ck_args(since=None, which="all"):
+    """(since, which) from `checks [since] [name]`; a name alone (`checks drift`) is accepted, a bad date or name raises."""
+    if since in CHECKS:  # 4 Dec 2026: `checks drift` ran every check with since="drift", printed zeros, then crashed
+        since, which = None, since
+    if since and not re.fullmatch(r"\d{4}-\d{2}-\d{2}(T\d{2}(:\d{2}){0,2}(\.\d+)?Z?)?", since):
+        raise ValueError(f"checks: since must look like 2026-11-16 or 2026-11-16T12:55, not {since!r}")
+    if which != "all" and which not in CHECKS:
+        raise ValueError(f"checks: no check named {which!r}; names: {', '.join(CHECKS)}")
+    return since, which
+
+
+def ck_one(name, since):
+    """Printed output of one check. CK_CUT skips transcripts last written before SINCE, except for checks with their own start."""
+    global CK_CUT
+    import contextlib, io
+    buf = io.StringIO()
+    CK_CUT = None if name in ("drift", "changelog", "selftests", "preamble") else ck_cut(since)
+    try:
+        with contextlib.redirect_stdout(buf):
+            CHECKS[name](since)
+    except Exception as error:  # one broken check must not hide the others
+        buf.write(f"{name}: FAILED {type(error).__name__}: {error}\n")
+    finally:
+        CK_CUT = None
+    return buf.getvalue()
 
 
 def checks(since=None, which="all"):
     """Print every check (or the one named) for turns after SINCE (an ISO UTC prefix such as 2026-11-16T12:55; default 30 days ago)."""
+    since, which = ck_args(since, which)
     since = since or (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M")
-    for name, fn in CHECKS.items():
-        if which in ("all", name):
-            fn(since)
+    if which != "all":
+        print(ck_one(which, since), end="")
+        return
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+    names = [n for n in CHECKS if n != "selftests"]  # selftests runs other programs: only by name
+    with ProcessPoolExecutor(4, mp_context=get_context("fork")) as ex:  # fork: a spawned child would lose selftest's PROJECTS
+        for text in ex.map(ck_one, names, [since] * len(names)):
+            print(text, end="", flush=True)
 
 
 def selftest():
     """Smallest check of the counting rules: a request split over two lines counts once, and flags fire."""
     import contextlib, io, os, tempfile
-    global ROOT, PROJECTS
+    tu = lambda name, inp: {"type": "tool_use", "name": name, "input": inp}
+    assert not ck_settings_write(tu("Write", {"file_path": "/x/report.md", "content": "settings.json claude-opus-4-7 auto"}))
+    assert ck_settings_write(tu("Edit", {"file_path": "/h/.claude/settings.json", "old_string": "a", "new_string": "claude-opus-4-7"}))
+    assert ck_settings_write(tu("Bash", {"command": "jq '.modelSettings[\"m\"]=1' settings.json > t && mv t settings.json"}))
+    assert not ck_settings_write({"type": "text", "text": "settings.json"})
+    global ROOT, PROJECTS, HOME
     with tempfile.TemporaryDirectory() as tmp:
         ROOT, PROJECTS = Path(tmp) / ".claude", Path(tmp) / ".claude" / "projects"
         (PROJECTS / "-demo").mkdir(parents=True)
@@ -1501,8 +2376,146 @@ def selftest():
         for want in ("leftopen: 1 turns with 5+ tool calls; last text has \"Left open\" 1", "nudges: 1 prompts carried the context line; fired {'topic': 1}",
                      "fanouts: 1 new turns spawned 3+ agents; with a cost line 1; 5+ agents without one 0", "askme: 1 prompts in 1 sessions",
                      "subagents: s4  ", "raw           100", "tasks: 1 sessions closed 1 tasks", "preamble: CLAUDE.md (User): median 4 bytes over 1", "blocked: " + now[:10] + " {'main:sleep': 1}",
-                     "context: ('m', '" + now[:10] + "') {'<300k': 7}", "worktree add", "vendor/node_modules copy into worktree"):
+                     "context: ('m', '" + now[:10] + "') {'<300k': 3}", "worktree add", "vendor/node_modules copy into worktree"):
             assert want in out, (want, out)
+        # 22 Dec 2026: a wake-up or a compaction summary continues the turn; only a refused sleep counts as a sleep block
+        at = lambda n: (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=n)).isoformat()
+        rec = lambda n, kind, content: {"type": kind, "timestamp": at(n), "message": {"id": f"w{n}", "model": "m", "content": content}}
+        agent = lambda n: rec(n, "assistant", [{"type": "tool_use", "id": f"g{n}", "name": "Agent", "input": {"subagent_type": "worker"}}])
+        line = {"type": "attachment", "timestamp": at(6), "attachment": {"type": "hook_system_message", "content": "3 agents this prompt: about 14M tokens"}}
+        s6 = [rec(1, "user", "walk it"), agent(2), rec(3, "user", [{"type": "tool_result", "tool_use_id": "g2", "content": "agentId: abcdef123456"}]),
+              rec(4, "assistant", [{"type": "text", "text": "Left open: x\nDone: y\nRunning: none"}]),
+              rec(5, "user", 'Another Claude session sent a message: <agent-message from="abcdef123456">'), agent(6), agent(7), line,
+              rec(8, "user", "<artifact-content-authored-by-others/>\nThis session is being continued from a previous conversation"),
+              rec(9, "user", [{"type": "tool_result", "tool_use_id": "z", "is_error": True, "content": "Exit code 1: sleep: usage"}]), rec(10, "user", "is it done?")]
+        (proj / "s6.jsonl").write_text("\n".join(json.dumps(x) for x in s6) + "\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            for name in ("status", "fanouts", "blocked"):
+                CHECKS[name](now[:10])
+        out = buf.getvalue()
+        for want in ('status: 1 prompts ask what is done or left', '1 with Done: and Running:', '1 "Running: none" followed by', "across wake-ups: 1; with a cost line 1",
+                     "blocked: " + now[:10] + " {'main:sleep': 1}", "blocked: sleep in subagents 0 in"):
+            assert want in out, (want, out)
+        for t, want in (("so all the walks are done?", 1), ("what is left", 1), ("close what is left open", 0), ("walk the phone apps", 0)):
+            assert bool(CK_STATUS.search(t)) == want, t
+    # drift, changelog, selftests, workflows, denials, compactions: the pure parts
+    h = ck_hide({"env": {"A": "1"}, "apiKeyHelper": "x", "modelSettings": {"m": {"autoCompactWindow": 300000}}, "model": "opus"})
+    assert h == {"env": {"A": "<hidden>"}, "apiKeyHelper": "<hidden>", "modelSettings": {"m": {"autoCompactWindow": 300000}}, "model": "opus"}, h
+    old, new = ck_flat({"modelSettings": {"m": {"autoCompactWindow": 300000}}, "gone": 1}), ck_flat({"modelSettings": {"m": {"autoCompactWindow": "auto"}}, "new": [1]})
+    assert ck_diff(old, new) == ([("modelSettings.m.autoCompactWindow", 300000, "auto")], [("new", [1])], [("gone", 1)]), ck_diff(old, new)
+    ents = ck_changelog_entries("# Changelog\n\n## 2.1.334\n\n- Changed auto-compact's per-model auto setting\n- Fixed a typo\n\n## 2.1.9\n- x\n")
+    assert list(ents) == ["2.1.334", "2.1.9"] and CHANGELOG_WORDS.search(ents["2.1.334"][0]) and not CHANGELOG_WORDS.search(ents["2.1.334"][1]), ents
+    assert ck_vtuple("2.1.334") > ck_vtuple("2.1.99")
+    o, n, c = ck_order([("1", "Fixed a"), ("1", "Added b"), ("2", "Improved c"), ("2", "Changed d"), ("3", "Windows tweak")])
+    assert [x[1] for x in o] == ["Added b", "Changed d", "Fixed a", "Improved c", "Windows tweak"] and n == 2 and c == "added/changed 2, fixed/improved 2, other 1", (o, c)
+    assert ck_change(list("abc"), list("abde")) == "list 3 -> 4 items (+2, -1)" and ck_change("x" * 812, "y" * 845) == "string 812 -> 845 chars"
+    assert ck_change(1, "auto") == '1 -> "auto"' and ck_brief({"a": 1}) == "dict 1 keys" and "octocat" not in ck_brief("octocat" * 20)
+    with tempfile.TemporaryDirectory() as td:  # same-day re-run never overwrites an audit; -N folders order by date then N
+        r, t = Path(td), dt.date.today().isoformat()
+        assert audit_current(r, new=True) == r / f"harness-audit-{t}"
+        for n in ("harness-audit-2026-01-02", "harness-audit-2026-01-02-2", "harness-audit-2026-01-02-10", "harness-audit-2026-01-03", f"harness-audit-{t}"):
+            (r / n).mkdir()
+        assert [audit_key(p) for p in audit_folders(r)][:4] == [("2026-01-02", 1), ("2026-01-02", 2), ("2026-01-02", 10), ("2026-01-03", 1)]
+        (r / f"harness-audit-{t}" / "report.md").write_text("x")
+        assert audit_current(r) == r / f"harness-audit-{t}" and audit_current(r, new=True) == r / f"harness-audit-{t}-2"
+        (r / f"harness-audit-{t}-2").mkdir()
+        assert audit_current(r) == r / f"harness-audit-{t}-2" and audit_current(r, new=True) == r / f"harness-audit-{t}-2"
+        (r / f"harness-audit-{t}-2" / "report.md").write_text("x")
+        assert audit_current(r, new=True) == r / f"harness-audit-{t}-3"
+    assert ck_run(["python3", "-c", "import sys; print('boom'); sys.exit(1)"]) == ("FAIL", "boom")
+    assert ck_run(["python3", "-c", "pass"])[0] == "ok" and ck_run(["python3", "-c", "import time; time.sleep(5)"], 0.5)[0] == "timeout"
+    with tempfile.TemporaryDirectory() as td:
+        a, b = Path(td) / "a", Path(td) / "b.test.sh"
+        a.write_text("if x == '--self-test': pass"); b.write_text("echo")
+        assert ck_unlisted({str(a)}, [a, b]) == [b] and ck_unlisted(set(), [a, b]) == [a, b]
+    assert ck_denial_kind("Permission for this action was denied by the Claude Code auto mode classifier. Reason: [X]") == "denied"
+    assert ck_denial_kind("gave no verdict for Bash: another call") == "no verdict"
+    with tempfile.TemporaryDirectory() as td:  # workflows, compactions, denials end to end
+        ROOT, PROJECTS = Path(td) / ".claude", Path(td) / ".claude" / "projects"
+        sess = PROJECTS / "-demo" / "s9"
+        wf = sess / "subagents" / "workflows" / "wf_abcdef12-345"
+        wf.mkdir(parents=True)
+        ts = "2026-12-01T10:00:00.000Z"
+        asst = lambda i, model: json.dumps({"type": "assistant", "timestamp": ts, "message": {"model": model, "id": i, "usage": {"input_tokens": 1, "cache_creation_input_tokens": 2, "cache_read_input_tokens": 3, "output_tokens": 4}}})
+        (wf / "agent-a.jsonl").write_text(asst("r1", "m1") + "\n" + asst("r1", "m1") + "\n" + asst("r2", "m2") + "\n")
+        call = {"type": "assistant", "timestamp": ts, "message": {"model": "m1", "id": "w", "content": [
+            {"type": "tool_use", "id": "tw", "name": "Workflow", "input": {"script": "export const meta = {\n  name: 'demo-wave',"}},
+            {"type": "tool_use", "id": "tb", "name": "Bash", "input": {"command": "rm -rf x"}}]}}
+        back = {"type": "user", "timestamp": ts, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tw", "content": "started wf_abcdef12-345"},
+            {"type": "tool_result", "tool_use_id": "tb", "is_error": True, "content": "Permission for this action was denied by the Claude Code auto mode classifier. Reason: [Destructive]."}]}}
+        boundary = {"type": "system", "timestamp": ts, "compactMetadata": {"trigger": "auto", "preTokens": 270000}}
+        (sess.parent / "s9.jsonl").write_text("\n".join(r if isinstance(r, str) else json.dumps(r) for r in (asst("a", "opus-x"), call, back, boundary)) + "\n")
+        os.chdir(td)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ck_workflows("2026-12-01"); ck_denials("2026-12-01"); ck_compactions("2026-12-01")
+        out = buf.getvalue()
+        for want in ("workflows: 1 runs, 1 agents, 0.00B raw tokens", "demo-wave", "requests     2", "denials: 1 since", "{'denied': 1}", "compactions: 2026-12-01 m1: 1 auto, preTokens min 270,000 max 270,000"):
+            assert want in out, (want, out)
+        assert next(Path(td).glob("harness-audit-*/workflow-runs.tsv")).read_text().splitlines()[1].split("\t")[3:5] == ["1", "2"]
+        (ROOT / "skills" / "x").mkdir(parents=True)
+        os.chdir(ROOT / "skills" / "x")
+        home, HOME, ROOT = HOME, Path(td).resolve(), ROOT.resolve()
+        assert ck_audit_out().parent == ROOT / "cache" and not list(Path.cwd().iterdir()), "an audit folder inside the skill"
+        os.chdir(td)
+        HOME = home
+    assert ck_denial_kind("x" * 400 + " classifier") is None, "a match past 400 characters must not count"
+    assert ck_sid('/p/-x/abc/subagents/agent-1.jsonl') == 'abc'
+    assert ck_sid('/p/-x/abc/subagents/workflows/wf_1/agent-2.jsonl') == 'abc'  # not a session named "workflows"
+    assert ck_sid('/p/-x/abc.jsonl') == 'abc'
+    with tempfile.TemporaryDirectory() as tmp:  # drift names the session whose tool call wrote the changed key
+        PROJECTS = Path(tmp)
+        (PROJECTS / "-p").mkdir()
+        call = {"type": "assistant", "timestamp": now, "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {
+            "command": "jq '.modelSettings[\"m-1\"].autoCompactWindow = \"auto\"' settings.json > t && mv t settings.json"}}]}}
+        (PROJECTS / "-p" / "abcdef123.jsonl").write_text(json.dumps(call) + "\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ck_drift_who(["modelSettings.m-1.autoCompactWindow", "hooks.Stop"], 0)
+        assert "abcdef12" in buf.getvalue() and "hooks.Stop: no tool call" in buf.getvalue(), buf.getvalue()
+    assert ck_odd_windows({"autoCompactWindow": 600000, "modelSettings": {"a": {"autoCompactWindow": 300000}, "b": {"autoCompactWindow": "auto"}, "c": {}}}) == ["b"]
+    assert ck_odd_windows({"autoCompactWindow": "auto"}) == ["global"]
+    assert ck_no_window({"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 1}, "claude-opus-5-6": {"effortLevel": "xhigh"}}}, ["claude-opus-5-5", "claude-opus-5-6", "<synthetic>"]) == ["claude-opus-5-6"]
+    assert ck_version("Opus 5.6") == ck_version("claude-opus-5-6") == ("opus", (5, 6)) and ck_version("opus") is None
+    assert ck_index("claude-sonnet-5-6", {"cache_read_input_tokens": 10_000_000, "output_tokens": 100_000}) == ("sonnet", 2.0)
+    hour = {"cache_creation_input_tokens": 1_000_000, "cache_creation": {"ephemeral_1h_input_tokens": 1_000_000}}
+    assert ck_index("claude-opus-5-6", hour) == ("opus", 8.0) and ck_index("claude-sonnet-5-6", {"cache_creation_input_tokens": 1_000_000}) == ("sonnet", 2.5)
+    assert ck_index("claude-opus-4-8", {"cache_read_input_tokens": 1_000_000}) == ("opus-4", .5)  # not priced as Opus 5
+    steps = ck_limit_steps([("2026-12-20T10:00", 50), ("2026-12-21T10:00", 60), ("2026-12-21T20:00", 61), ("2026-12-22T10:00", 71), ("2026-12-22T10:05", 70), ("2026-12-23T10:00", 0), ("2026-12-23T10:01", 71), ("2026-12-23T11:00", 2)],
+                           [("2026-12-20T12:00", 20), ("2026-12-22T09:00", 40), ("2026-12-23T10:30", 99)])
+    assert [(s[2], s[3], s[5], s[6]) for s in steps] == [(50, 60, 2, 1), (61, 71, 4, .5)], steps  # split at the promotion; a reset and a 2-point step dropped
+    with tempfile.TemporaryDirectory() as tmp:  # idle, costparts, slow, limit readings on one small transcript
+        PROJECTS = Path(tmp)
+        (PROJECTS / "-p").mkdir()
+        at = lambda hm: f"2026-12-10T{hm}:00.000Z"
+        use = lambda i, hm, r, w: {"type": "assistant", "timestamp": at(hm), "message": {"id": i, "model": "claude-opus-5-6", "content": [
+            {"type": "tool_use", "id": "t" + i, "name": "Bash", "input": {"command": "cd x && npm run test:unit"}}], "usage": {"cache_read_input_tokens": r, "cache_creation_input_tokens": w}}}
+        done = lambda i, hm: {"type": "user", "timestamp": at(hm), "message": {"content": [{"type": "tool_result", "tool_use_id": "t" + i, "content": "ok"}]}}
+        note = {"type": "attachment", "timestamp": at("08:01"), "attachment": {"content": "Limits: 5-hour 3%, week 38%, fine. One of your commands was slow."}}
+        rows = [use("a", "08:00", 150000, 1000), done("a", "08:03"), note, use("b", "10:00", 9000, 145000), done("b", "10:00"),
+                {"type": "system", "subtype": "compact_boundary", "timestamp": at("10:54"), "compactMetadata": {"trigger": "auto", "preTokens": 210000}}, use("c", "12:30", 9000, 80000)]
+        rows.append(rows[-1])  # the same request written twice, as real transcripts do
+        (PROJECTS / "-p" / "s.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        out = "".join(ck_one(n, "2026-12-10") for n in ("idle", "costparts", "slow", "context"))
+        for want in ("idle: idle 100-200k: 1 returns re-wrote 0.14M", "idle: 1 compactions made while idle, 210,000", "main context 100k+: 2 requests",
+                     "slow: 1 of 2 Bash calls over 60 s", "1 slow-command notes", "{'<300k': 3}", "3 min in   1 calls  npm run test:unit"):
+            assert want in out, (want, out)
+        assert ck_readings("2026-12-10") == [("2026-12-10T08:01", 38)] and "FAILED" not in out
+        os.utime(PROJECTS / "-p" / "s.jsonl", (0, 0))
+        assert "0 of 0 Bash calls" in ck_one("slow", "2026-12-10") and CK_CUT is None  # an old file is skipped, and the cut is cleared
+    for p, want in (("so everything is good on the server ?", 1), ("briefly tell me what you did and what is left open", 1), ("is all the data in the table sorted", 0)):
+        assert bool(CK_STATUS.search(p)) == bool(want), p
+    r0 = dt.datetime(2026, 12, 26, 20, tzinfo=dt.timezone.utc)
+    assert ck_week("2026-12-19T20:00:00.000Z", r0) == "2026-12-19T20:00" and ck_week("2026-12-19T19:59:00.000Z", r0) == "2026-12-12T20:00"
+    assert ck_args("drift") == (None, "drift") and ck_args("2026-12-04T14:09", "drift") == ("2026-12-04T14:09", "drift")
+    for bad in (("selftest",), ("2026-12-04", "nope")):
+        try:
+            ck_args(*bad)
+            raise AssertionError(f"ck_args accepted {bad}")
+        except ValueError:
+            pass
     print("selftest ok")
 
 
