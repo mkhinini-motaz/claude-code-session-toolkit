@@ -83,9 +83,15 @@ The four skills (`code-audit`, `harness-audit`, `notion-task-pages`, `plain-pros
 /plugin install session-toolkit --marketplace mkhinini-motaz/claude-code-session-toolkit
 ```
 
+Four hooks install as a second plugin, with nothing to edit in `settings.json`: the context size on each prompt, your working state back after compaction, a token estimate before a large fan-out, and a watch for stuck subagents. [`session-hooks/`](session-hooks/) has the details.
+
+```
+/plugin install session-hooks --marketplace mkhinini-motaz/claude-code-session-toolkit
+```
+
 [`directory/`](directory/) is a code-free copy (two skills and the worker agent) for Anthropic's plugin directory.
 
-The other command-line tools and hooks install with `install.sh`. Clone the repo, then install the tools you want. Each folder's README says what it needs.
+The other command-line tools, the status line and the hooks that stop, refuse or change something install with `install.sh`. Clone the repo, then install the tools you want. Each folder's README says what it needs.
 
     ./install.sh --list                     # the tools
     ./install.sh --dry-run token-report     # show what would be copied

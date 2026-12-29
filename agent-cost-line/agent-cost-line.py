@@ -61,7 +61,7 @@ def handle(ev, tmp):
     if len(runs) not in STEPS:
         return None
     share = sum(SHARE[f] for k, f in runs if k != "workflow")
-    week = f", about {share:.1f}% of a week's plan allowance" if share else ""
+    week = f", about {share:.1f}% of a Pro plan's week" if share else ""
     return {"systemMessage": f"{len(runs)} agents this prompt: about {total:.0f}M tokens at 30-day medians per type{week}."}
 
 
@@ -72,7 +72,7 @@ def self_test():
         assert handle({**base, "hook_event_name": "UserPromptSubmit"}, d) is None
         outs = [handle(agent, d) for _ in range(3)]
         assert outs[0] is None and outs[1] is None, outs
-        assert outs[2] and "3 agents" in outs[2]["systemMessage"] and "about 1.2% of a week" in outs[2]["systemMessage"], outs
+        assert outs[2] and "3 agents" in outs[2]["systemMessage"] and "about 1.2% of a Pro plan's week" in outs[2]["systemMessage"], outs
         assert family("worker", None) == "sonnet" and family("worker", "opus") == "opus" and family("reviewer", None) == "opus"
         handle({**base, "hook_event_name": "UserPromptSubmit"}, d)
         assert handle(agent, d) is None  # counter was reset

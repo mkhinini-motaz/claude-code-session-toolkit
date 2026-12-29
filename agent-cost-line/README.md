@@ -1,6 +1,6 @@
 # agent-cost-line
 
-A hook that warns when one prompt fans out into many subagents. It counts the Agent calls since your last prompt and, at the 3rd, 5th, 10th, 15th and 20th, shows a message such as "5 agents this prompt: about 23M tokens at 30-day medians per type, about 2.0% of a week's plan allowance." A Workflow call can start dozens of agents at once, so each one shows a line of its own.
+A hook that warns when one prompt fans out into many subagents. It counts the Agent calls since your last prompt and, at the 3rd, 5th, 10th, 15th and 20th, shows a message such as "5 agents this prompt: about 23M tokens at 30-day medians per type, about 2.0% of a Pro plan's week." A Workflow call can start dozens of agents at once, so each one shows a line of its own.
 
 ## Install
 

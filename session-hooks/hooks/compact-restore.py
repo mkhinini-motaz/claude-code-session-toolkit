@@ -1,0 +1,1 @@
+../../compact-restore/compact-restore.py

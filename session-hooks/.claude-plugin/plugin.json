@@ -1,0 +1,12 @@
+{
+  "name": "session-hooks",
+  "description": "Four Claude Code hooks: context size and plan limits on each prompt, your working state back after compaction, a token estimate before a large subagent fan-out, and a watch for stuck subagents. Adds the token-report, subagent-cost and agent-watch commands. macOS.",
+  "author": {
+    "name": "mkhinini-motaz",
+    "url": "https://github.com/mkhinini-motaz"
+  },
+  "homepage": "https://github.com/mkhinini-motaz/claude-code-session-toolkit/tree/main/session-hooks",
+  "repository": "https://github.com/mkhinini-motaz/claude-code-session-toolkit",
+  "license": "MIT",
+  "keywords": ["claude-code", "hooks", "token-usage", "subagents", "compaction"]
+}

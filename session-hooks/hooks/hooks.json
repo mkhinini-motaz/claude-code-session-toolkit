@@ -1,0 +1,19 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "matcher": "compact", "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/compact-restore.py\"" } ] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [
+        { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/token-report\" hook" },
+        { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/agent-cost-line.py\"" }
+      ] }
+    ],
+    "PreToolUse": [
+      { "matcher": "Agent|Workflow", "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/agent-cost-line.py\"" } ] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Agent", "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/agent-watch-remind.sh\"" } ] }
+    ]
+  }
+}
