@@ -1,7 +1,7 @@
 {
   "name": "session-toolkit",
-  "version": "0.5.0",
-  "description": "Claude Code session tools: four skills (code audit, harness audit, Notion task pages, plain prose) and a worker agent. The other CLI tools and hooks install with install.sh.",
+  "version": "0.6.0",
+  "description": "Claude Code session tools: five skills (app walk, code audit, harness audit, Notion task pages, plain prose) and a worker agent. The other CLI tools and hooks install with install.sh.",
   "author": {
     "name": "mkhinini-motaz",
     "url": "https://github.com/mkhinini-motaz"

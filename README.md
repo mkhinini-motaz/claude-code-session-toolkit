@@ -52,6 +52,7 @@ I measure each change to my setup on my session transcripts. A few results:
 
 | Tool | What it does |
 | --- | --- |
+| [`skills/app-walk/`](skills/app-walk/) | A guide for checking a finished app on its real screens with one or two agents: which steps, what to prepare, a brief to copy, how to check a claim. |
 | [`skills/code-audit/`](skills/code-audit/) | A read-only repo audit skill with a brief template, five stack guides and ten helper scripts. |
 | [`skills/harness-audit/`](skills/harness-audit/) | Audits how you work with Claude Code from local session history; read-only; ends with a ranked report. |
 | [`skills/plain-prose/`](skills/plain-prose/) | A skill and checker that remove AI-writing tells from docs and reports. |
@@ -77,7 +78,7 @@ I measure each change to my setup on my session transcripts. A few results:
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/hooks-dark.svg"><img src="docs/diagrams/hooks.svg" alt="Diagram of where the tools plug in: session start, each prompt, before and after a tool call, the status line and the shell."></picture>
 
 ## Install
-The four skills (`code-audit`, `harness-audit`, `notion-task-pages`, `plain-prose`) and the `worker` agent install as one Claude Code plugin, inside a session (Claude Code 2.1.275 or later):
+The five skills (`app-walk`, `code-audit`, `harness-audit`, `notion-task-pages`, `plain-prose`) and the `worker` agent install as one Claude Code plugin, inside a session (Claude Code 2.1.275 or later):
 
 ```
 /plugin install session-toolkit --marketplace mkhinini-motaz/claude-code-session-toolkit
@@ -101,7 +102,7 @@ The other command-line tools, the status line and the hooks that stop, refuse or
 
 ## Use with other agents
 
-The four skills are `SKILL.md` folders, a format Codex, Cursor, GitHub Copilot, Gemini CLI and OpenCode also load. All five read a project's `.agents/skills/` folder, so copying a skill folder there should work. The command-line tools and hooks are for Claude Code and are not portable. I have only tested the skills in Claude Code.
+The five skills are `SKILL.md` folders, a format Codex, Cursor, GitHub Copilot, Gemini CLI and OpenCode also load. All five read a project's `.agents/skills/` folder, so copying a skill folder there should work. The command-line tools and hooks are for Claude Code and are not portable. I have only tested the skills in Claude Code.
 
 The root `plugin.json` follows the [Agent Plugins](https://github.com/agentplugins/agent-plugins-spec/blob/main/spec/1.1.0.md) standard (1.1.0), so clients that load it can install this as a plugin. The list at https://agent-plugins.org/compatible-clients names Cursor, GitHub Copilot, ChatGPT & Codex, Kiro, Hermes Agent, OpenClaw, Grok Bot, NanoClaw, OpenHands, Perplexity Computer and Google Antigravity. I have not tested it in any of them, since none is installed here. Claude Code keeps using `.claude-plugin/`.
 

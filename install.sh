@@ -12,7 +12,7 @@ case "$DEST" in *'"'*|*\\*) echo "CLAUDE_HOME must not contain \" or \\"; exit 2
 # how the hook commands name DEST: quoted (inside the JSON string) when it holds anything but plain path characters
 REF="$DEST"; case "$DEST" in *[!A-Za-z0-9_./-]*) REF="\\\"$DEST\\\"" ;; esac
 REF=$(printf '%s' "$REF" | sed 's/[&|\\]/\\&/g') # escaped for the sed replacement below
-TOOLS="token-report notes bg reap-dev-servers agent-watch compact-restore code-audit plain-prose harness-audit notion img-shrink browse apify status-line agent-cost-line heavy-job-guard worker-agent notion-task-pages reminders commit emu check-16kb"
+TOOLS="token-report notes bg reap-dev-servers agent-watch compact-restore app-walk code-audit plain-prose harness-audit notion img-shrink browse apify status-line agent-cost-line heavy-job-guard worker-agent notion-task-pages reminders commit emu check-16kb"
 
 # tool -> "source|target" lines (target relative to $DEST)
 files() {
@@ -35,7 +35,7 @@ files() {
     commit)           echo "commit/commit|bin/commit" ;;
     check-16kb)       echo "check-16kb/check-16kb|bin/check-16kb" ;;
     emu)              for f in emu ui.py demo.sh gps.sh storelang.sh rn.mjs; do echo "emu/$f|emu/$f"; done ;;
-    code-audit|plain-prose|harness-audit|notion-task-pages)
+    app-walk|code-audit|plain-prose|harness-audit|notion-task-pages)
       find "skills/$1" -type f ! -name .DS_Store ! -name README.md ! -name '*.pyc' ! -path '*/__pycache__/*' ! -path '*/tests/*' | sort |
         while read -r f; do echo "$f|$f"; done ;;
     *) return 1 ;;
