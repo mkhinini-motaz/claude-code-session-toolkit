@@ -28,6 +28,10 @@ nochk "DONE-ITEM-42"; nochk "No state file survived"; chk "/x/b.php"  # a subage
 mkdir -p $SP/task1; echo "TASK-STATE-7" > $SP/task1/state.md  # a worker's <task>/state.md; newer than State.md
 OUT=$(run); nochk "TASK-STATE-7"; chk "DONE-ITEM-42"  # the main thread never gets a worker's file
 rm -f $SP/State.md; OUT=$(run); nochk "TASK-STATE-7"; chk "No state file survived"
+# scratchpad_dir in the hook input: a folder that does not hold the session id
+N=$(mktemp -d)/scratchpad; mkdir -p "$N"; pad(){ echo "{\"session_id\":\"$SID\",\"transcript_path\":\"$TR\",\"cwd\":\"/x\",\"source\":\"compact\",\"scratchpad_dir\":\"$N\"}" | python3 $H; }
+OUT=$(pad); chk "No state file survived compaction. Write $N/state.md"
+echo "NEW-PATH-9" > "$N/state.md"; OUT=$(pad); chk "NEW-PATH-9"; rm -rf "$(dirname "$N")"
 rm -rf $SP/task1; rm -f $SP/State.md; rm -rf "$T"; rmdir "$SP" "$(dirname "$SP")" "$(dirname "$(dirname "$SP")")" 2>/dev/null
 echo "bad json" | python3 $H; [ $? = 0 ] || { echo "FAIL: nonzero exit"; fail=1; }
 [ $fail = 0 ] && echo "compact-restore: all assertions passed"; exit $fail

@@ -5,9 +5,11 @@
                                                  or toggle; NAME is any piece of its text. --props: properties only
   notion set <page> Name=Value ...               change properties; multi-select, relation and people take comma lists,
                                                  a date takes 2026-11-20 or 2026-11-20..2026-11-22, an empty value clears
-  notion put <page> NAME [file|-] [--empty]      replace a part's body with Markdown (stdin when no file); a first line
+  notion put <page> NAME [file|-] [--empty] [--drop]  replace a part's body with Markdown (stdin when no file); a first line
                                                  "= text" renames the part's heading, callout or toggle. An empty body
-                                                 is refused unless --empty (which clears the part)
+                                                 is refused unless --empty (which clears the part). A toggle or callout
+                                                 inside a heading's part stays, and is named, unless the new body holds
+                                                 one with the same title or --drop is given
   notion add <page> NAME [file|-]                insert Markdown at the top of a part (a History toggle is newest first)
   notion query <database> [Prop=V | Prop!=V]... [--cols A,B]   rows as TSV. = means equals (contains for text,
                                                  multi-select, relation); an empty V tests for empty; filters are ANDed
@@ -174,7 +176,7 @@ def source(rest):
     if rest and rest[0] != "-": return open(rest[0], encoding="utf-8").read()
     return sys.stdin.read()
 
-def write(c, pid, name, md, mode, empty=False):
+def write(c, pid, name, md, mode, empty=False, drop=False):
     lines = md.strip("\n").split("\n")
     rename = mode == "put" and lines[0].startswith("= ")
     blocks = np.convert("\n".join(lines[1:] if rename else lines))
@@ -185,12 +187,18 @@ def write(c, pid, name, md, mode, empty=False):
     if rename: c.call("PATCH", f"/blocks/{b['id']}", {t: {"rich_text": np.cap(np.rich(lines[0][2:].strip()))}})
     # put: the old body goes only once the new one is in, so a refused write (a 400) loses nothing
     old = (children(c, b["id"]) if cont else top[i + 1:j]) if mode == "put" else []
+    # a toggle or callout is a part of its own: a put on the last heading deleted the History toggle below it
+    title = lambda x: "".join(r.get("plain_text") or r.get("text", {}).get("content", "") for r in x[x["type"]].get("rich_text", [])).strip().lower()
+    new_ = {title(x) for x in blocks if x["type"] in ("callout", "toggle")}
+    kept = [] if cont or drop else [x for x in old if x["type"] in ("callout", "toggle") and title(x) not in new_]
+    old = [x for x in old if x not in kept]
     if blocks:
         if cont: np.send(c, b["id"], blocks, start=(mode == "add"))
         else: np.send(c, pid, blocks, after=b["id"])
     for k in old: c.call("DELETE", f"/blocks/{k['id']}")
     top = children(c, pid); i, j, _ = bounds(top, next(n for n, x in enumerate(top) if x["id"] == b["id"]))  # by id: "= text" may rename it
     print("\n".join(render(load(c, top[i:j]))))
+    for x in kept: print(f"kept the {x['type']} \"{title(x)}\" (not in the new body; --drop deletes it)", file=sys.stderr)
 
 def new(c, parent, title, pairs, md):
     try: P = c.call("GET", f"/databases/{parent}")["properties"]
@@ -337,10 +345,16 @@ def self_test():
     for n, x in enumerate(f.top): x["id"] = f"b{n}"
     with __import__("contextlib").redirect_stdout(__import__("io").StringIO()): write(f, "pg", "Part", "", "put", empty=True)
     assert [m for m, _ in f.log].count("DELETE") == 1, f.log
+    # a put on a heading keeps the toggle below it, unless the new body has that toggle or --drop is given
+    for body, drop, gone in (("new", False, 1), ("new\n▸ History\n  - x", False, 2), ("new", True, 2)):
+        f = Fake(False); f.top = api(np.convert("## Part\nold\n▸ History\n  - 20 Nov: one")); err = __import__("io").StringIO()
+        for n, x in enumerate(f.top): x["id"], x["has_children"] = f"b{n}", False
+        with __import__("contextlib").redirect_stdout(__import__("io").StringIO()), __import__("contextlib").redirect_stderr(err): write(f, "pg", "Part", body, "put", drop=drop)
+        assert [m for m, _ in f.log].count("DELETE") == gone and ("kept the toggle" in err.getvalue()) == (gone == 1), (body, drop, f.log)
     for argv in (["trash", "0" * 32, "--dry-run"], ["put", "0" * 32, "Part", "--emtpy"]):
         try: main(argv); raise AssertionError(f"unknown flag accepted: {argv}")
         except SystemExit as e: assert "unknown flag" in str(e), e
-    print("self-test ok: render round trip, part bounds, filters, property values, put order and rename, empty put, unknown flags")
+    print("self-test ok: render round trip, part bounds, filters, property values, put order and rename, empty put, kept toggle, unknown flags")
 
 # ---------- main ----------
 def main(a):
@@ -351,8 +365,8 @@ def main(a):
     cols = next((rest[i + 1].split(",") for i, x in enumerate(rest) if x == "--cols" and i + 1 < len(rest)), None)
     flag = lambda i, x: x.startswith("--") and (i == 0 or rest[i - 1] not in ("--part", "--cols"))
     # an unknown flag was a positional, so `trash <id> --dry-run` really trashed the page
-    bad = [x for i, x in enumerate(rest) if flag(i, x) and x not in ("--part", "--cols", "--props", "--empty")]
-    if bad: sys.exit(f"unknown flag {bad[0]}: notion takes --part, --cols, --props and --empty (put); nothing was sent")
+    bad = [x for i, x in enumerate(rest) if flag(i, x) and x not in ("--part", "--cols", "--props", "--empty", "--drop")]
+    if bad: sys.exit(f"unknown flag {bad[0]}: notion takes --part, --cols, --props, --empty and --drop (put); nothing was sent")
     pos = [x for i, x in enumerate(rest) if not flag(i, x) and (i == 0 or rest[i - 1] not in ("--part", "--cols"))]
     if not pos: sys.exit(__doc__)
     c = np.Client(np.token(), False); c.quiet = True
@@ -364,7 +378,7 @@ def main(a):
     if cmd == "edit" and len(pos) == 3: return edit(c, pid, pos[1], pos[2])
     if cmd == "get": get(c, pid, parts, "--props" in rest)
     elif cmd == "set" and len(pos) > 1: setp(c, pid, pos[1:])
-    elif cmd in ("put", "add") and len(pos) > 1: write(c, pid, pos[1], source(pos[2:]), cmd, "--empty" in rest)
+    elif cmd in ("put", "add") and len(pos) > 1: write(c, pid, pos[1], source(pos[2:]), cmd, "--empty" in rest, "--drop" in rest)
     elif cmd == "query": query(c, pid, pos[1:], cols)
     elif cmd == "trash": c.call("PATCH", f"/pages/{pid}", {"archived": True}); print("trashed", pid)
     else: sys.exit(__doc__)

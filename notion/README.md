@@ -21,7 +21,7 @@ The scripts read the token in-process and never print it.
 ## Usage
 
     notion get <page> [--part NAME]... [--props]
-    notion put <page> NAME [file|-]       replace one section's body with Markdown
+    notion put <page> NAME [file|-] [--empty] [--drop]   replace one section's body with Markdown
     notion add <page> NAME [file|-]       insert at the top of one section
     notion edit <page> "old" "new"        change text in the one block or table cell that holds it
     notion set <page> Name=Value ...      change properties
@@ -36,7 +36,7 @@ The scripts read the token in-process and never print it.
 
 `notion put` and `notion-push --replace` write the new blocks first and delete the old ones after, so a refused write loses nothing. Page IDs and URLs are accepted, including a URL that ends in a year or `?v=`. A 409, a 429 or a failure to connect is retried for every request. A 5xx, a timeout or a reset after sending is retried only for reads: a write stops with a note to check the page, because it may have landed.
 
-`notion` refuses an unknown `--flag` before sending anything. `notion put` refuses an empty body; pass `--empty` to clear a part on purpose.
+`notion` refuses an unknown `--flag` before sending anything. `notion put` refuses an empty body; pass `--empty` to clear a part on purpose. When the part is a heading, a toggle or callout inside it stays, and is named on stderr, unless the new body holds one with the same title; pass `--drop` to delete it too.
 
 ## IPv4 first
 

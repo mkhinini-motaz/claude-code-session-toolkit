@@ -67,6 +67,7 @@ def main():
             c = (c or '').strip() if isinstance(c, str) else ''
             if c and not c.startswith('<') and not c.startswith('This session is being continued'):
                 prompts.append(c)
+    scratch = p.get('scratchpad_dir') or scratch  # in the hook input since Claude Code 2.1.257
     path = (written if written and os.path.exists(written) else None) if sub else find_state(sid, written, scratch)
     out = ['[compact-restore] The conversation was just compacted. Working state recovered from disk:']
     if path:

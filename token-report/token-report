@@ -323,9 +323,11 @@ def hook(over):
     if ctx >= over * 1000:
         slug = os.path.basename(os.path.dirname(p['transcript_path']))
         sid = p.get('session_id', '')
-        hits = glob.glob(f'/private/tmp/claude-*/*/{sid}/scratchpad/[sS][tT][aA][tT][eE].md')
+        # scratchpad_dir: in the hook input since Claude Code 2.1.257; the path no longer always holds the session id
+        pad = p.get('scratchpad_dir') or f'/private/tmp/claude-{os.getuid()}/{slug}/{sid}/scratchpad'
+        hits = glob.glob(f'{glob.escape(pad)}/[sS][tT][aA][tT][eE].md')
         st = (f' State file last written {int((time.time() - max(map(os.path.getmtime, hits))) // 60)} min ago.' if hits else
-              f' No state file yet: write /private/tmp/claude-{os.getuid()}/{slug}/{sid}/scratchpad/state.md')
+              f' No state file yet: write {pad}/state.md')
     note = (' Auto-compaction is near: keep the scratchpad state file (done, decisions, next, what failed and why, files touched) '
             'current so it loses nothing.' + st) if ctx >= over * 1000 else ''
     print(f'Context: {ctx // 1000}k tokens.{limits()}{no_window(model)}{note}' + (f' {tips}' if tips else ''))
@@ -551,6 +553,11 @@ def self_test():
         open(os.path.join(d, 'p', 'x.jsonl'), 'w').write(line('assistant', 'z', 200_000))
         assert 'unrelated' in run('s-a') and 'unrelated' not in run('s-a') and 'unrelated' in run('s-b')
         assert 'Broad request' in run('s-a', 'fix everything') and 'Context: 200k' in run('s-a')
+        for pad, want in ((d, f'write {d}/state.md'), (None, '/p/s-c/scratchpad/state.md')):  # the hook input names the scratchpad, or not
+            sys.stdin = io.StringIO(json.dumps({'session_id': 's-c', 'transcript_path': os.path.join(d, 'p', 'x.jsonl'), 'scratchpad_dir': pad}))
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                hook(100)
+            assert want in buf.getvalue(), buf.getvalue()
         sys.stdin = io.StringIO('[1,2]'); hook(300)  # valid JSON that is not an object: no crash
         sys.stdin = sys.__stdin__
         # tasks: two closes in session A (one titled), one in B plus a non-Done update and a local-server call
